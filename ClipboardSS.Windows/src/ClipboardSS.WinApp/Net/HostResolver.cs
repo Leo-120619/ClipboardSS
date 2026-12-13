@@ -22,6 +22,15 @@ public sealed class HostResolver(
     private readonly TimeSpan _retryDelay = retryDelay ?? TimeSpan.FromMilliseconds(250);
     private readonly ConcurrentDictionary<string, IPAddress[]> _lastKnown = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Records addresses learned another way (the mDNS resolve's own A record), so a host whose
+    /// <c>.local</c> name Windows never answers for is still reachable through the fallback.
+    /// </summary>
+    public void Remember(string host, IPAddress[] addresses)
+    {
+        if (addresses.Length > 0 && !IPAddress.TryParse(host, out _)) _lastKnown[host] = addresses;
+    }
+
     public async Task<IPAddress[]> ResolveAsync(string host, CancellationToken cancellationToken = default)
     {
         if (IPAddress.TryParse(host, out var literal)) return [literal];
