@@ -207,6 +207,13 @@ public sealed class MdnsService : IDisposable
             if (string.IsNullOrWhiteSpace(host)) return;
             var name = properties.GetValueOrDefault("deviceName");
             if (string.IsNullOrWhiteSpace(name)) name = id.ToString("D");
+            // The resolve already carries the peer's IPv4 address. Keep it: Windows often fails a
+            // later lookup of the same .local name (always on networks set to Public).
+            if (instance.Ip4Address != IntPtr.Zero)
+            {
+                var ip4 = new System.Net.IPAddress(BitConverter.GetBytes(Marshal.ReadInt32(instance.Ip4Address)));
+                HostResolver.Shared.Remember(host, [ip4]);
+            }
             var port = instance.Port == 0 ? (ushort)51888 : instance.Port;
             var ttl = _serviceTtls.TryGetValue(resolving.ServiceName, out var recordTtl) ? recordTtl : DefaultTtl;
             _peers.Upsert(resolving.ServiceName, new Peer(id, name, host, port, version), ttl, DateTimeOffset.UtcNow);
