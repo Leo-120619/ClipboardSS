@@ -128,7 +128,7 @@ struct DevicesView: View {
                 }
             }
         }
-        .frame(width: 400, height: 500)
+        .frame(width: 520, height: 540)
     }
 
     /// Devices the user can pick to pair with: discovered, not paired yet, and on protocol v2.
@@ -242,18 +242,102 @@ struct PairedDeviceRow: View {
         model.deviceNeedsUpdate(device.id)
     }
 
+    private var link: DeviceLinkState {
+        model.linkState(for: device.id)
+    }
+
+    private var statusText: String {
+        guard device.connected else { return isOnline ? "Paused" : "Paused · offline" }
+        switch link {
+        case .twoWay: return "Connected both ways"
+        case .sendOnly: return "Reachable · not hearing from it"
+        case .receiveOnly: return "One-way · can't reach it"
+        case .offline: return "Offline"
+        }
+    }
+
+    private var statusColor: Color {
+        guard device.connected else { return .secondary }
+        switch link {
+        case .twoWay: return .green
+        case .sendOnly, .receiveOnly: return .orange
+        case .offline: return Color.secondary.opacity(0.7)
+        }
+    }
+
+    private var statusHelp: String {
+        guard device.connected else { return "Paused on this Mac. Press Connect to sync again." }
+        switch link {
+        case .twoWay:
+            return "This Mac and \(device.name) each verified the other in the last few seconds."
+        case .sendOnly:
+            return "This Mac can reach \(device.name), but \(device.name) has not checked in with this Mac lately."
+        case .receiveOnly:
+            return "\(device.name) reaches this Mac, but this Mac's checks to \(device.name) get no answer."
+        case .offline:
+            return "Neither side has verified the other lately."
+        }
+    }
+
+    /// What to do about a one-way link; nil when there is nothing to fix.
+    private var statusHint: String? {
+        guard device.connected else { return nil }
+        switch link {
+        case .receiveOnly:
+            return "Clips copied here will not arrive on \(device.name). Keep ClipboardSS open on it and check it is on this Wi-Fi with no VPN."
+        case .sendOnly:
+            return "Clips from \(device.name) may not arrive here. Open ClipboardSS on it."
+        case .twoWay, .offline:
+            return nil
+        }
+    }
+
+    @ViewBuilder private var activityLine: some View {
+        let activity = model.clipActivity[device.id]
+        if let activity, activity.lastSentAt != nil || activity.lastReceivedAt != nil {
+            HStack(spacing: 4) {
+                if let sentAt = activity.lastSentAt {
+                    if let failure = activity.lastSendOutcome?.failureMessage {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                        Text("Last clip not delivered: \(failure)").foregroundStyle(.red)
+                    } else {
+                        Image(systemName: "arrow.up.circle.fill").foregroundStyle(.green)
+                        Text("Sent")
+                        Text(sentAt, style: .relative)
+                        Text("ago")
+                    }
+                }
+                if let receivedAt = activity.lastReceivedAt {
+                    if activity.lastSentAt != nil { Text("·") }
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.green)
+                    Text("Received")
+                    Text(receivedAt, style: .relative)
+                    Text("ago")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        } else {
+            Text("No clips exchanged since this Mac app started")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
     var body: some View {
         HStack {
-            VStack(alignment: .leading) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(device.name)
                     .font(.headline)
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(isOnline ? Color.green : Color.secondary.opacity(0.5))
+                        .fill(statusColor)
                         .frame(width: 7, height: 7)
-                    Text(isOnline ? "Online" : "Offline")
+                    Text(statusText)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(isOnline ? Color.green : Color.secondary)
+                        .foregroundStyle(statusColor)
+                        .help(statusHelp)
                     if let host = device.host {
                         Text("· \(host)")
                             .font(.caption)
@@ -272,6 +356,13 @@ struct PairedDeviceRow: View {
                             .help(ProtocolMismatch.updateOtherDeviceMessage)
                     }
                 }
+                if let hint = statusHint {
+                    Text(hint)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                activityLine
             }
             Spacer()
             Button(isConnected ? "Disconnect" : "Connect") {

@@ -77,11 +77,11 @@ struct ClipCard: View {
     private var actions: some View {
         HStack(spacing: 6) {
             Button {
-                model.paste(clip, mode: .keepClipboardOpenAfterPaste)
+                model.sendToDevices(clip)
             } label: {
-                actionIcon("arrow.turn.down.left", coachTarget: .pasteButton)
+                sendIcon
             }
-            .help("Paste and keep ClipboardSS open")
+            .help("Send to paired devices")
 
             Button {
                 model.copy(clip)
@@ -119,6 +119,18 @@ struct ClipCard: View {
             .help("Delete clip")
         }
         .buttonStyle(.borderless)
+    }
+
+    /// The send button, showing for a moment how the last press ended.
+    @ViewBuilder private var sendIcon: some View {
+        switch model.clipSendFeedback[clip.id] {
+        case true?:
+            actionIcon("checkmark", coachTarget: .pasteButton).foregroundStyle(.green)
+        case false?:
+            actionIcon("exclamationmark.triangle", coachTarget: .pasteButton).foregroundStyle(.orange)
+        case nil:
+            actionIcon("arrow.turn.down.left", coachTarget: .pasteButton)
+        }
     }
 
     private func actionIcon(

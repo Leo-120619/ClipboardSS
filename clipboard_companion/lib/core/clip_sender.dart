@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'models.dart';
 import 'paired_device_store.dart';
 import 'crypto_utils.dart';
+import 'device_link.dart';
 
 class ClipSendSummary {
   final int successCount;
@@ -17,6 +18,9 @@ class ClipSendSummary {
   /// Names of peers that refused the clip as stale: their clock disagrees with ours.
   final List<String> clockOutOfSyncPeerNames;
 
+  /// How the send to each paired peer ended, by canonical device id.
+  final Map<String, ClipDeliveryOutcome> outcomes;
+
   const ClipSendSummary({
     required this.successCount,
     required this.failureCount,
@@ -24,6 +28,7 @@ class ClipSendSummary {
     required this.hasVisiblePeers,
     this.needsUpdateCount = 0,
     this.clockOutOfSyncPeerNames = const [],
+    this.outcomes = const {},
   });
 
   bool get hasPairedTargets => successCount + failureCount > 0;
@@ -60,7 +65,9 @@ class ClipSender {
     var skippedUnpairedCount = 0;
     var needsUpdateCount = 0;
     final clockOutOfSync = <String>[];
+    final outcomes = <String, ClipDeliveryOutcome>{};
     for (final peer in targets) {
+      final peerId = canonicalDeviceId(peer.id);
       final key = await pairedStore.getKey(peer.id);
       if (key == null) {
         skippedUnpairedCount += 1;
@@ -68,6 +75,7 @@ class ClipSender {
       }
       if (peer.needsUpdate) {
         needsUpdateCount += 1;
+        outcomes[peerId] = ClipDeliveryOutcome.needsUpdate;
         continue;
       }
 
@@ -97,11 +105,19 @@ class ClipSender {
 
         if (response.statusCode == 200) {
           successCount += 1;
+          outcomes[peerId] = ClipDeliveryOutcome.delivered;
         } else {
           failureCount += 1;
-          if (response.statusCode == 426) needsUpdateCount += 1;
-          if (isStaleResponse(response.statusCode, response.body)) {
+          if (response.statusCode == 426) {
+            needsUpdateCount += 1;
+            outcomes[peerId] = ClipDeliveryOutcome.needsUpdate;
+          } else if (isStaleResponse(response.statusCode, response.body)) {
             clockOutOfSync.add(peer.name);
+            outcomes[peerId] = ClipDeliveryOutcome.clockOutOfSync;
+          } else if (response.statusCode == 401) {
+            outcomes[peerId] = ClipDeliveryOutcome.refused;
+          } else {
+            outcomes[peerId] = ClipDeliveryOutcome.unreachable;
           }
           developer.log(
             'Failed to send to ${peer.name}: ${response.statusCode}',
@@ -110,6 +126,7 @@ class ClipSender {
         }
       } catch (e) {
         failureCount += 1;
+        outcomes[peerId] = ClipDeliveryOutcome.unreachable;
         developer.log('Error sending to ${peer.name}: $e', name: 'ClipSender');
       }
     }
@@ -121,6 +138,7 @@ class ClipSender {
       hasVisiblePeers: true,
       needsUpdateCount: needsUpdateCount,
       clockOutOfSyncPeerNames: clockOutOfSync,
+      outcomes: outcomes,
     );
   }
 }

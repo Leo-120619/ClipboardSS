@@ -83,6 +83,17 @@ class ClipServer {
   /// Shared with [fileReceiver] in production (one guard per process).
   final ReplayGuard replayGuard;
 
+  /// Called for every request a paired device authenticated with its pair key (a
+  /// ping answered with a pong, or an accepted clip), with the address it came from.
+  void Function(String deviceId, String remoteHost, {required bool isClip})?
+  onAuthenticatedContact;
+
+  static String _remoteHost(Request request) =>
+      (request.context['shelf.io.connection_info'] as HttpConnectionInfo?)
+          ?.remoteAddress
+          .address ??
+      '';
+
   HttpServer? _server;
   int get port => _server?.port ?? 0;
 
@@ -276,6 +287,14 @@ class ClipServer {
         getKey: pairedStore.getKey,
         replayGuard: replayGuard,
       );
+      // A pong is only sealed for a ping that opened with the pair key.
+      if (status == 200) {
+        onAuthenticatedContact?.call(
+          envelope.sourceDeviceId,
+          _remoteHost(request),
+          isClip: false,
+        );
+      }
       return Response(
         status,
         body: jsonEncode(body),
@@ -331,6 +350,11 @@ class ClipServer {
         return Response(400, body: 'Invalid image payload');
       }
       onClipReceived(payload);
+      onAuthenticatedContact?.call(
+        envelope.sourceDeviceId,
+        _remoteHost(request),
+        isClip: true,
+      );
 
       return Response.ok('OK');
     } on BodyTooLargeException {

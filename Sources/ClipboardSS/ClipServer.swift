@@ -18,6 +18,11 @@ public final class ClipServer: @unchecked Sendable {
     private let advertisesService: Bool
     /// How long an accepted connection may take to deliver one complete request.
     private let requestDeadline: TimeInterval
+    /// Called for every request a paired device authenticated with its pair key (a ping
+    /// answered with a pong, or an accepted clip), with the address it came from.
+    public var onAuthenticatedContact: (@Sendable (_ deviceId: UUID, _ remoteHost: String, _ kind: ContactKind) -> Void)?
+
+    public enum ContactKind: Sendable { case ping, clip }
 
     public init(
         identity: DeviceIdentity,
@@ -251,6 +256,7 @@ public final class ClipServer: @unchecked Sendable {
             )
             self.sendResponse(resp, on: connection)
         } else if request.method == "POST", request.path == LivenessPing.path {
+            let remoteHost = Self.remoteHost(from: connection.endpoint)
             Task {
                 let result = await LivenessPing.respond(
                     body: request.body,
@@ -258,14 +264,19 @@ public final class ClipServer: @unchecked Sendable {
                     pairedStore: self.pairingCoordinator.pairedStore,
                     replayGuard: self.replayGuard
                 )
+                // A pong is only sealed for a ping that opened with the pair key.
+                if result.statusCode == 200, let envelope = Self.decodeEnvelope(request.body) {
+                    self.onAuthenticatedContact?(envelope.sourceDeviceId, remoteHost, .ping)
+                }
                 self.sendResponse(
                     HTTPResponse(statusCode: result.statusCode, headers: ["Content-Type": "application/json"], body: result.body),
                     on: connection
                 )
             }
         } else if request.path == "/v1/clip" {
+            let remoteHost = Self.remoteHost(from: connection.endpoint)
             Task {
-                self.sendResponse(await self.handleClipRequest(body: request.body), on: connection)
+                self.sendResponse(await self.handleClipRequest(body: request.body, remoteHost: remoteHost), on: connection)
             }
         } else if request.path.hasPrefix("/v1/pair/") {
             // Pairing is plaintext JSON. The 15 s request deadline only covers receiving the
@@ -284,7 +295,7 @@ public final class ClipServer: @unchecked Sendable {
     }
 
     /// `POST /v1/clip`: version → pairing → AEAD open → replay guard → pasteboard/store.
-    func handleClipRequest(body: Data) async -> HTTPResponse {
+    func handleClipRequest(body: Data, remoteHost: String? = nil) async -> HTTPResponse {
         do {
             let envelope = try JSONDecoder().decode(ClipEnvelope.self, from: body)
             guard envelope.v == ClipEnvelope.currentVersion else {
@@ -313,6 +324,7 @@ public final class ClipServer: @unchecked Sendable {
             }
 
             let result = try await receiver.receive(opened.payload)
+            if let remoteHost { onAuthenticatedContact?(envelope.sourceDeviceId, remoteHost, .clip) }
             let status = (result == .duplicate) ? "duplicate" : "ok"
             return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data("{\"status\":\"\(status)\"}".utf8))
         } catch {

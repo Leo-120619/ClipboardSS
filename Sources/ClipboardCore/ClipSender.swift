@@ -70,6 +70,8 @@ public struct ClipSendResult: Equatable, Sendable {
     public let needsUpdateCount: Int
     /// Names of peers that refused the clip as stale: their clock disagrees with ours.
     public let clockOutOfSyncPeerNames: [String]
+    /// How the send to each paired peer ended, by device id.
+    public let outcomes: [UUID: ClipDeliveryOutcome]
 
     public init(
         visiblePeerCount: Int,
@@ -77,7 +79,8 @@ public struct ClipSendResult: Equatable, Sendable {
         successCount: Int,
         failureCount: Int,
         needsUpdateCount: Int = 0,
-        clockOutOfSyncPeerNames: [String] = []
+        clockOutOfSyncPeerNames: [String] = [],
+        outcomes: [UUID: ClipDeliveryOutcome] = [:]
     ) {
         self.visiblePeerCount = visiblePeerCount
         self.pairedPeerCount = pairedPeerCount
@@ -85,6 +88,7 @@ public struct ClipSendResult: Equatable, Sendable {
         self.failureCount = failureCount
         self.needsUpdateCount = needsUpdateCount
         self.clockOutOfSyncPeerNames = clockOutOfSyncPeerNames
+        self.outcomes = outcomes
     }
 
     public var hasVisiblePeers: Bool { visiblePeerCount > 0 }
@@ -128,10 +132,12 @@ public struct ClipSender: Sendable {
         
         var pairedTargets: [(Peer, SymmetricKey)] = []
         var outdatedCount = 0
+        var outcomes: [UUID: ClipDeliveryOutcome] = [:]
         for peer in targets {
             if let key = try? await pairedStore.getKey(for: peer.id) {
                 if peer.needsUpdate {
                     outdatedCount += 1
+                    outcomes[peer.id] = .needsUpdate
                 } else {
                     pairedTargets.append((peer, key))
                 }
@@ -139,7 +145,7 @@ public struct ClipSender: Sendable {
         }
         
         if pairedTargets.isEmpty {
-            return ClipSendResult(visiblePeerCount: targets.count, pairedPeerCount: 0, successCount: 0, failureCount: 0, needsUpdateCount: outdatedCount)
+            return ClipSendResult(visiblePeerCount: targets.count, pairedPeerCount: 0, successCount: 0, failureCount: 0, needsUpdateCount: outdatedCount, outcomes: outcomes)
         }
         
         var imageBase64: String? = nil
@@ -210,10 +216,17 @@ public struct ClipSender: Sendable {
                     let statusError = error as? ClipSendHTTPStatusError
                     if statusError?.isUpgradeRequired == true {
                         refusedCount += 1
-                    }
-                    if statusError?.isStale == true {
+                        outcomes[peer.id] = .needsUpdate
+                    } else if statusError?.isStale == true {
                         clockOutOfSync.append(peer.name)
+                        outcomes[peer.id] = .clockOutOfSync
+                    } else if statusError?.statusCode == 401 {
+                        outcomes[peer.id] = .refused
+                    } else {
+                        outcomes[peer.id] = .unreachable
                     }
+                } else {
+                    outcomes[peer.id] = .delivered
                 }
             }
 
@@ -223,7 +236,8 @@ public struct ClipSender: Sendable {
                 successCount: pairedTargets.count - failures.count,
                 failureCount: failures.count,
                 needsUpdateCount: outdatedCount + refusedCount,
-                clockOutOfSyncPeerNames: clockOutOfSync.sorted()
+                clockOutOfSyncPeerNames: clockOutOfSync.sorted(),
+                outcomes: outcomes
             )
         }
     }

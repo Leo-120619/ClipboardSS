@@ -363,8 +363,8 @@ struct CoachMarkStep {
             spotlightPadding: 8
         ),
         CoachMarkStep(
-            title: "Paste and stay open",
-            message: "Use this paste button for the same keep-open behavior when you prefer a precise button action.",
+            title: "Send to your devices",
+            message: "Use this button to send the clip to your paired devices. The Devices page shows whether it arrived.",
             systemImage: "arrow.turn.down.left",
             spotlightTarget: .pasteButton,
             shape: .circle,

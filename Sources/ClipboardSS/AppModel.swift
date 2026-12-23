@@ -23,6 +23,14 @@ struct LivenessReport: Equatable, Sendable {
     }
 }
 
+/// The last clip sent to and received from one paired device, shown on the Devices page.
+struct DeviceClipActivity: Equatable, Sendable {
+    var lastSentAt: Date?
+    /// How the last send ended; nil until a clip was sent this session.
+    var lastSendOutcome: ClipDeliveryOutcome?
+    var lastReceivedAt: Date?
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var clips: [ClipItem]
@@ -63,6 +71,16 @@ final class AppModel: ObservableObject {
     /// Paired devices whose last ping was refused as stale: their clock disagrees with ours.
     /// Shown as "Clock out of sync"; never makes a device online or moves its host.
     @Published private(set) var clockSkewDeviceIds: Set<UUID> = []
+    /// Paired devices that reached this Mac lately: an authenticated ping or clip within
+    /// `DeviceLink.inboundFreshness`. With `onlineDeviceIds` it tells a two-way link from a
+    /// one-way one.
+    @Published private(set) var hearingFromDeviceIds: Set<UUID> = []
+    /// Last clip sent to / received from each paired device this session.
+    @Published private(set) var clipActivity: [UUID: DeviceClipActivity] = [:]
+    /// When, and from which address, each paired device last authenticated to this Mac.
+    private var lastInbound: [UUID: (host: String?, at: Date)] = [:]
+    /// Devices being pinged back right now because they just contacted us while offline.
+    private var inboundProbes: Set<UUID> = []
     @Published private(set) var transfers: [FileTransferState] = []
     @Published var pendingSend: PendingSend? {
         // However the picker closes (button or sheet binding), offer any shares still waiting.
@@ -201,6 +219,11 @@ final class AppModel: ObservableObject {
                 await self?.refreshDeviceLiveness()
             }
         }
+        clipServer.onAuthenticatedContact = { [weak self] deviceId, remoteHost, kind in
+            Task { @MainActor in
+                self?.noteAuthenticatedContact(from: deviceId, remoteHost: remoteHost, isClip: kind == .clip)
+            }
+        }
         clipServer.start()
         peerBrowser.start()
         Task {
@@ -229,6 +252,7 @@ final class AppModel: ObservableObject {
         livenessTask?.cancel()
         livenessTask = nil
         onlineDeviceIds = []
+        hearingFromDeviceIds = []
     }
 
     /// Rebuilds `onlineDeviceIds` from authenticated pings. Devices are pinged
@@ -237,9 +261,68 @@ final class AppModel: ObservableObject {
         let report = await Self.computeLiveness(
             devices: pairedDevices,
             mdnsPeers: peerBrowser.peers,
+            recentHosts: recentInboundHosts(),
             ping: pingDevice
         )
         await applyLiveness(report)
+        refreshHearingFrom()
+    }
+
+    // MARK: - Inbound contact
+
+    /// Addresses paired devices contacted us from within `DeviceLink.inboundHostLifetime`.
+    /// They only nominate a host to ping; a pong still has to prove it.
+    func recentInboundHosts(now: Date = Date()) -> [UUID: String] {
+        var hosts: [UUID: String] = [:]
+        for (id, contact) in lastInbound {
+            if let host = contact.host, now.timeIntervalSince(contact.at) <= DeviceLink.inboundHostLifetime {
+                hosts[id] = host
+            }
+        }
+        return hosts
+    }
+
+    /// Rebuilds `hearingFromDeviceIds` from the last authenticated contacts.
+    func refreshHearingFrom(now: Date = Date()) {
+        let paired = Set(pairedDevices.map(\.id))
+        lastInbound = lastInbound.filter { paired.contains($0.key) }
+        let hearing = Set(lastInbound.filter { now.timeIntervalSince($0.value.at) <= DeviceLink.inboundFreshness }.keys)
+        if hearing != hearingFromDeviceIds { hearingFromDeviceIds = hearing }
+    }
+
+    /// A paired device just proved itself to this Mac (a ping we answered or a clip we
+    /// accepted) from `remoteHost`. If we cannot reach it right now, ping it back at that
+    /// address at once: its address may have changed since the one we stored.
+    func noteAuthenticatedContact(from deviceId: UUID, remoteHost: String, isClip: Bool, now: Date = Date()) {
+        guard let device = pairedDevices.first(where: { $0.id == deviceId }) else { return }
+        lastInbound[deviceId] = (DeviceLink.nominableHost(remoteHost), now)
+        if !hearingFromDeviceIds.contains(deviceId) { hearingFromDeviceIds.insert(deviceId) }
+        if isClip {
+            clipActivity[deviceId, default: DeviceClipActivity()].lastReceivedAt = now
+        }
+
+        guard !onlineDeviceIds.contains(deviceId), !inboundProbes.contains(deviceId) else { return }
+        let hosts = Self.candidateHosts(
+            for: device,
+            mdnsPeers: peerBrowser.peers,
+            recentHost: lastInbound[deviceId]?.host
+        )
+        guard !hosts.isEmpty else { return }
+        inboundProbes.insert(deviceId)
+        let ping = pingDevice
+        Task {
+            let report = await Self.verify(device, hosts: hosts, ping: ping)
+            inboundProbes.remove(deviceId)
+            // Only a pong changes anything; a miss leaves the regular pass in charge.
+            if report.verifiedHosts[deviceId] != nil {
+                await applyLiveness(report, scope: [deviceId])
+            }
+        }
+    }
+
+    /// Both directions of the link to a paired device, for the Devices page.
+    func linkState(for id: UUID) -> DeviceLinkState {
+        DeviceLink.state(outbound: onlineDeviceIds.contains(id), inbound: hearingFromDeviceIds.contains(id))
     }
 
     /// Pings one paired device at one host over `POST /v1/ping` (500 ms timeout).
@@ -334,7 +417,9 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 try await pairingCoordinator.pairedStore.removeDevice(id: id)
+                clipActivity[id] = nil
                 await refreshPairedDevices()
+                refreshHearingFrom()
             } catch {
                 lastError = error.localizedDescription
             }
@@ -399,7 +484,7 @@ final class AppModel: ObservableObject {
         }
 
         let ping = pingDevice
-        let tried = Self.candidateHosts(for: device, mdnsPeers: peerBrowser.peers)
+        let tried = Self.candidateHosts(for: device, mdnsPeers: peerBrowser.peers, recentHost: recentInboundHosts()[id])
         var report = await Self.verify(device, hosts: tried, ping: ping)
         if report.verifiedHosts[id] == nil {
             let claimed = await SubnetSweeper.sweep().filter { $0.id == id }
@@ -562,9 +647,14 @@ final class AppModel: ObservableObject {
         return Array(byId.values)
     }
 
-    /// Hosts to ping for a device: its current mDNS address(es), then the stored one.
-    nonisolated static func candidateHosts(for device: PairedDevice, mdnsPeers: [Peer]) -> [String] {
-        var hosts = mdnsPeers.filter { $0.id == device.id }.map(\.host)
+    /// Hosts to ping for a device: the address it last contacted us from (`recentHost`), its
+    /// current mDNS address(es), then the stored one.
+    nonisolated static func candidateHosts(for device: PairedDevice, mdnsPeers: [Peer], recentHost: String? = nil) -> [String] {
+        var hosts: [String] = []
+        if let recentHost, !recentHost.isEmpty { hosts.append(recentHost) }
+        for host in mdnsPeers.filter({ $0.id == device.id }).map(\.host) where !hosts.contains(host) {
+            hosts.append(host)
+        }
         if let host = device.host, !host.isEmpty, !hosts.contains(host) {
             hosts.append(host)
         }
@@ -603,11 +693,12 @@ final class AppModel: ObservableObject {
     nonisolated static func computeLiveness(
         devices: [PairedDevice],
         mdnsPeers: [Peer],
+        recentHosts: [UUID: String] = [:],
         ping: @escaping @Sendable (PairedDevice, String) async -> PingOutcome
     ) async -> LivenessReport {
         await withTaskGroup(of: LivenessReport.self) { group in
             for device in devices {
-                let hosts = candidateHosts(for: device, mdnsPeers: mdnsPeers)
+                let hosts = candidateHosts(for: device, mdnsPeers: mdnsPeers, recentHost: recentHosts[device.id])
                 guard !hosts.isEmpty else { continue }
                 group.addTask { await verify(device, hosts: hosts, ping: ping) }
             }
@@ -639,7 +730,38 @@ final class AppModel: ObservableObject {
         return result
     }
 
-    private func broadcast(clip: ClipItem) async {
+    /// How the last "send to devices" press on a clip ended (true = every paired device
+    /// took it). Shown on that clip's send button for a moment.
+    @Published private(set) var clipSendFeedback: [UUID: Bool] = [:]
+
+    /// Sends an existing clip to the paired devices on request (the clip card's send button).
+    func sendToDevices(_ clip: ClipItem) {
+        Task {
+            let result = await broadcast(clip: clip)
+            let failure = result.map(Self.sendFailureMessage) ?? lastError
+            if let failure { lastError = failure }
+            clipSendFeedback[clip.id] = failure == nil
+            try? await Task.sleep(for: .seconds(2))
+            clipSendFeedback[clip.id] = nil
+        }
+    }
+
+    /// Why a requested send did not reach every paired device; nil when it did.
+    nonisolated static func sendFailureMessage(_ result: ClipSendResult) -> String? {
+        if result.needsUpdateCount > 0 { return ProtocolMismatch.updateOtherDeviceMessage }
+        if !result.clockOutOfSyncPeerNames.isEmpty {
+            return ProtocolMismatch.clockOutOfSyncMessage(deviceNames: result.clockOutOfSyncPeerNames)
+        }
+        if !result.hasPairedTargets { return "No connected paired device to send to." }
+        if result.failureCount == 0 { return nil }
+        if result.successCount > 0 {
+            return "Sent to \(result.successCount), \(result.failureCount) not reachable. See Devices."
+        }
+        return "Could not reach the paired device. See Devices."
+    }
+
+    @discardableResult
+    private func broadcast(clip: ClipItem) async -> ClipSendResult? {
         let targets = Self.composeSendTargets(
             mdnsPeers: peerBrowser.peers,
             pairedDevices: pairedDevices,
@@ -648,13 +770,26 @@ final class AppModel: ObservableObject {
         )
         do {
             let result = try await clipSender.broadcast(clip: clip, to: targets)
+            recordClipOutcomes(result.outcomes)
             if result.needsUpdateCount > 0 {
                 lastError = ProtocolMismatch.updateOtherDeviceMessage
             } else if !result.clockOutOfSyncPeerNames.isEmpty {
                 lastError = ProtocolMismatch.clockOutOfSyncMessage(deviceNames: result.clockOutOfSyncPeerNames)
             }
+            return result
         } catch {
             lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Remembers how the last clip send to each device ended, for the Devices page.
+    func recordClipOutcomes(_ outcomes: [UUID: ClipDeliveryOutcome], now: Date = Date()) {
+        for (id, outcome) in outcomes where pairedDevices.contains(where: { $0.id == id }) {
+            var activity = clipActivity[id] ?? DeviceClipActivity()
+            activity.lastSentAt = now
+            activity.lastSendOutcome = outcome
+            clipActivity[id] = activity
         }
     }
 

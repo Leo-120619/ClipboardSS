@@ -11,6 +11,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
 
+import 'core/device_link.dart';
 import 'core/app_state.dart';
 import 'core/clip_sender.dart';
 import 'core/content_hasher.dart';
@@ -1062,7 +1063,7 @@ class _ClipActions extends StatelessWidget {
       children: [
         _ClipActionButton(
           icon: Icons.keyboard_return_rounded,
-          tooltip: 'Send to Mac',
+          tooltip: 'Send to paired devices',
           onPressed: () async {
             final state = context.read<AppState>();
             final sendSummary = await state.sendClip(clip);
@@ -1149,7 +1150,10 @@ String _sendSummaryMessage(ClipSendSummary summary) {
   if (summary.successCount > 0) {
     return 'Sent to ${summary.successCount}, ${summary.failureCount} unreachable';
   }
-  return 'Mac not reachable';
+  if (summary.outcomes.values.contains(ClipDeliveryOutcome.refused)) {
+    return 'The other device refused it (paused or unpaired there)';
+  }
+  return 'Not delivered: the other device is not reachable. See Devices.';
 }
 
 class DevicesScreen extends StatefulWidget {
@@ -1222,6 +1226,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
         _PairedDevicesCard(
           devices: state.pairedStore.devices,
           isOnline: state.isDeviceOnline,
+          linkState: state.linkState,
+          clipActivity: state.clipActivity,
           needsUpdate: state.isDeviceOutdated,
           clockSkewed: state.isDeviceClockSkewed,
           onSetConnected: state.setDeviceConnected,
@@ -1719,6 +1725,8 @@ class PairingComparisonPanel extends StatelessWidget {
 class _PairedDevicesCard extends StatelessWidget {
   final List<PairedDevice> devices;
   final bool Function(String id) isOnline;
+  final DeviceLinkState Function(String id) linkState;
+  final DeviceClipActivity? Function(String id) clipActivity;
   final bool Function(String id) needsUpdate;
   final bool Function(String id) clockSkewed;
   final Future<void> Function(String id) onUnpair;
@@ -1728,12 +1736,94 @@ class _PairedDevicesCard extends StatelessWidget {
   const _PairedDevicesCard({
     required this.devices,
     required this.isOnline,
+    required this.linkState,
+    required this.clipActivity,
     required this.needsUpdate,
     required this.clockSkewed,
     required this.onUnpair,
     required this.onSetConnected,
     this.onSendFile,
   });
+
+  static const _muted = Color(0xFF134E4A);
+
+  String _statusText(PairedDevice device) {
+    if (!device.connected) {
+      return isOnline(device.id) ? 'Paused' : 'Paused · offline';
+    }
+    return switch (linkState(device.id)) {
+      DeviceLinkState.twoWay => 'Connected both ways',
+      DeviceLinkState.sendOnly => 'Reachable · not hearing from it',
+      DeviceLinkState.receiveOnly => "One-way · can't reach it",
+      DeviceLinkState.offline => 'Offline',
+    };
+  }
+
+  Color _statusColor(PairedDevice device) {
+    if (!device.connected) return _muted.withValues(alpha: 0.35);
+    return switch (linkState(device.id)) {
+      DeviceLinkState.twoWay => const Color(0xFF10B981),
+      DeviceLinkState.sendOnly ||
+      DeviceLinkState.receiveOnly => const Color(0xFFF59E0B),
+      DeviceLinkState.offline => _muted.withValues(alpha: 0.35),
+    };
+  }
+
+  Color _statusTextColor(PairedDevice device) {
+    if (!device.connected) return _muted.withValues(alpha: 0.6);
+    return switch (linkState(device.id)) {
+      DeviceLinkState.twoWay => const Color(0xFF047857),
+      DeviceLinkState.sendOnly ||
+      DeviceLinkState.receiveOnly => const Color(0xFFB45309),
+      DeviceLinkState.offline => _muted.withValues(alpha: 0.6),
+    };
+  }
+
+  /// What to do about a one-way link; null when there is nothing to fix.
+  String? _statusHint(PairedDevice device) {
+    if (!device.connected) return null;
+    return switch (linkState(device.id)) {
+      DeviceLinkState.receiveOnly =>
+        'Clips sent from here will not arrive on ${device.name}. Open '
+            'ClipboardSS on it and check it is on this Wi-Fi with no VPN.',
+      DeviceLinkState.sendOnly =>
+        'Clips from ${device.name} may not arrive here. Keep this app open, '
+            'and check ${device.name} shows this device as connected.',
+      DeviceLinkState.twoWay || DeviceLinkState.offline => null,
+    };
+  }
+
+  static String _clock(DateTime time) {
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
+  }
+
+  Widget _activityLine(ThemeData theme, PairedDevice device) {
+    final activity = clipActivity(device.id);
+    final sentAt = activity?.lastSentAt;
+    final receivedAt = activity?.lastReceivedAt;
+    final failure = activity?.lastSendOutcome?.failureMessage;
+    final String text;
+    if (sentAt == null && receivedAt == null) {
+      text = 'No clips exchanged since this app opened';
+    } else {
+      text = [
+        if (sentAt != null)
+          failure != null
+              ? 'Last clip not delivered: $failure'
+              : 'Sent ${_clock(sentAt)}',
+        if (receivedAt != null) 'Received ${_clock(receivedAt)}',
+      ].join(' · ');
+    }
+    return Text(
+      text,
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: failure != null
+            ? theme.colorScheme.error
+            : _muted.withValues(alpha: 0.6),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1800,28 +1890,22 @@ class _PairedDevicesCard extends StatelessWidget {
                                       width: 8,
                                       height: 8,
                                       decoration: BoxDecoration(
-                                        color: isOnline(device.id)
-                                            ? const Color(0xFF10B981)
-                                            : const Color(
-                                                0xFF134E4A,
-                                              ).withValues(alpha: 0.35),
+                                        color: _statusColor(device),
                                         shape: BoxShape.circle,
                                       ),
                                     ),
                                     const SizedBox(width: 6),
-                                    Text(
-                                      isOnline(device.id)
-                                          ? 'Online'
-                                          : 'Offline',
-                                      style: theme.textTheme.bodySmall
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w600,
-                                            color: isOnline(device.id)
-                                                ? const Color(0xFF047857)
-                                                : const Color(
-                                                    0xFF134E4A,
-                                                  ).withValues(alpha: 0.6),
-                                          ),
+                                    Flexible(
+                                      child: Text(
+                                        _statusText(device),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.bodySmall
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                              color: _statusTextColor(device),
+                                            ),
+                                      ),
                                     ),
                                     if (clockSkewed(device.id)) ...[
                                       const SizedBox(width: 6),
@@ -1879,6 +1963,17 @@ class _PairedDevicesCard extends StatelessWidget {
                                     ],
                                   ],
                                 ),
+                                if (_statusHint(device) case final hint?) ...[
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    hint,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: const Color(0xFFB45309),
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(height: 3),
+                                _activityLine(theme, device),
                               ],
                             ),
                           ),

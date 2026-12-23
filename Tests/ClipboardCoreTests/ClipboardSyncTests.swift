@@ -290,6 +290,21 @@ struct ClipboardSyncTests {
         let result = try await sender.broadcast(clip: clip, to: [Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)])
         #expect(result.failureCount == 1)
         #expect(result.needsUpdateCount == 1)
+        #expect(result.outcomes == [peerId: .needsUpdate])
+    }
+
+    @Test("ClipSender reports a 401 as refused by that device")
+    func clipSenderReportsRefusal() async throws {
+        let pairedStore = try PairedDeviceStore(storageURL: try syncTemporaryDirectory().appendingPathComponent("keys.json"), keyStorage: FakePairKeyStorage())
+        let transport = FakePeerTransport()
+        transport.responseData = HTTPCodec.encodeResponse(HTTPResponse(statusCode: 401, headers: [:], body: Data("Paused".utf8)))
+        let sender = ClipSender(identity: DeviceIdentity(id: UUID(), name: "Mac"), pairedStore: pairedStore, transport: transport, storageDirectory: try syncTemporaryDirectory())
+        let peerId = UUID()
+        try await pairedStore.addDevice(PairedDevice(id: peerId, name: "Phone"), key: SymmetricKey(size: .bits256))
+
+        let clip = ClipItem(type: .text, createdAt: Date(), text: "hi", previewText: "hi", contentHash: "123")
+        let result = try await sender.broadcast(clip: clip, to: [Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)])
+        #expect(result.outcomes == [peerId: .refused])
     }
 
     @Test("ClipSender reports a stale answer as the clock being out of sync with that device")
@@ -347,6 +362,7 @@ struct ClipboardSyncTests {
         let result = try await sender.broadcast(clip: clip, to: [peer])
         #expect(result.successCount == 0)
         #expect(result.failureCount == 1)
+        #expect(result.outcomes == [peerId: .unreachable])
     }
 }
 

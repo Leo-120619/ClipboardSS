@@ -22,6 +22,7 @@ import 'file_transfer_ui.dart';
 import 'incoming_share.dart';
 import 'android_downloads.dart';
 import 'subnet_sweeper.dart';
+import 'device_link.dart';
 import 'liveness_ping.dart';
 import 'received_file_notifications.dart';
 
@@ -184,13 +185,22 @@ class LivenessReport {
 typedef DevicePing =
     Future<PingOutcome> Function(PairedDevice device, String host);
 
-/// Hosts to ping for a device: its current mDNS address(es), then the stored one.
-List<String> candidateHosts(PairedDevice device, List<Peer> mdnsPeers) {
+/// Hosts to ping for a device: the address it last contacted us from
+/// ([recentHost]), its current mDNS address(es), then the stored one.
+List<String> candidateHosts(
+  PairedDevice device,
+  List<Peer> mdnsPeers, {
+  String? recentHost,
+}) {
   final id = canonicalDeviceId(device.id);
-  final hosts = mdnsPeers
-      .where((peer) => canonicalDeviceId(peer.id) == id)
-      .map((peer) => peer.host)
-      .toList();
+  final hosts = <String>[
+    if (recentHost != null && recentHost.isNotEmpty) recentHost,
+  ];
+  for (final peer in mdnsPeers) {
+    if (canonicalDeviceId(peer.id) == id && !hosts.contains(peer.host)) {
+      hosts.add(peer.host);
+    }
+  }
   final host = device.host;
   if (host != null && host.isNotEmpty && !hosts.contains(host)) {
     hosts.add(host);
@@ -241,11 +251,20 @@ Future<LivenessReport> computeDeviceLiveness({
   required List<PairedDevice> devices,
   required List<Peer> mdnsPeers,
   required DevicePing ping,
+  Map<String, String> recentHosts = const {},
 }) async {
   final report = LivenessReport();
   final partials = await Future.wait(
     devices.map(
-      (device) => verifyDevice(device, candidateHosts(device, mdnsPeers), ping),
+      (device) => verifyDevice(
+        device,
+        candidateHosts(
+          device,
+          mdnsPeers,
+          recentHost: recentHosts[canonicalDeviceId(device.id)],
+        ),
+        ping,
+      ),
     ),
   );
   for (final partial in partials) {
@@ -368,6 +387,15 @@ class AppState extends ChangeNotifier {
   /// Paired devices whose last ping was refused as stale: their clock disagrees with
   /// ours. Shown as "Clock out of sync"; never makes a device online or moves its host.
   final Set<String> clockSkewDeviceIds = {};
+
+  /// Inbound contacts and clip activity per paired device, for the Devices page.
+  final DeviceLinkTracker linkTracker = DeviceLinkTracker();
+
+  /// Devices heard from lately, as last published (see [_refreshHearingFrom]).
+  Set<String> _hearingFrom = const {};
+
+  /// Devices being pinged back right now because they contacted us while offline.
+  final Set<String> _inboundProbes = {};
 
   /// One guard for every envelope endpoint, kept across network restarts, so a nonce
   /// is single-use for the whole process.
@@ -635,6 +663,8 @@ class AppState extends ChangeNotifier {
         rethrow;
       }
 
+      nextClipServer.onAuthenticatedContact = _noteAuthenticatedContact;
+
       peerBrowser = nextPeerBrowser;
       peerAdvertiser = nextPeerAdvertiser;
       pairingCoordinator = nextPairingCoordinator;
@@ -804,7 +834,11 @@ class AppState extends ChangeNotifier {
     final client = http.Client();
     try {
       final ping = _devicePing(client);
-      final tried = candidateHosts(device, peerBrowser.peers);
+      final tried = candidateHosts(
+        device,
+        peerBrowser.peers,
+        recentHost: linkTracker.recentHosts()[canonical],
+      );
       final report = await verifyDevice(device, tried, ping);
       if (!report.verifiedHosts.containsKey(canonical)) {
         final claimed = (await SubnetSweeper.sweep(
@@ -971,9 +1005,75 @@ class AppState extends ChangeNotifier {
       devices: devices,
       mdnsPeers: peerBrowser.peers,
       ping: _devicePing(client),
+      recentHosts: linkTracker.recentHosts(),
     );
     await _applyLiveness(report, devices, rebuildAll: true);
+    linkTracker.retain({
+      for (final device in pairedStore.devices) canonicalDeviceId(device.id),
+    });
+    if (_refreshHearingFrom()) notifyListeners();
   }
+
+  /// Republishes which devices reached us lately; true when that changed.
+  bool _refreshHearingFrom() {
+    final hearing = linkTracker.hearingFrom();
+    if (setEquals(hearing, _hearingFrom)) return false;
+    _hearingFrom = hearing;
+    return true;
+  }
+
+  /// A paired device just proved itself to us (a ping we answered or a clip we
+  /// accepted) from [remoteHost]. If we cannot reach it right now, ping it back at
+  /// that address at once: its address may have changed since the one we stored.
+  void _noteAuthenticatedContact(
+    String deviceId,
+    String remoteHost, {
+    required bool isClip,
+  }) {
+    final canonical = canonicalDeviceId(deviceId);
+    final device = pairedStore.devices
+        .where((candidate) => canonicalDeviceId(candidate.id) == canonical)
+        .firstOrNull;
+    if (device == null) return;
+    linkTracker.noteContact(canonical, remoteHost, isClip: isClip);
+    if (_refreshHearingFrom() || isClip) notifyListeners();
+
+    if (isDeviceOnline(canonical) ||
+        _livenessTimer == null ||
+        !_inboundProbes.add(canonical)) {
+      return;
+    }
+    unawaited(() async {
+      try {
+        final client = _livenessClient ??= http.Client();
+        final report = await verifyDevice(
+          device,
+          candidateHosts(
+            device,
+            peerBrowser.peers,
+            recentHost: linkTracker.recentHosts()[canonical],
+          ),
+          _devicePing(client),
+        );
+        // Only a pong changes anything; a miss leaves the regular pass in charge.
+        if (report.verifiedHosts.containsKey(canonical)) {
+          await _applyLiveness(report, [device], rebuildAll: false);
+        }
+      } catch (_) {
+        // No evidence; the next liveness pass decides.
+      } finally {
+        _inboundProbes.remove(canonical);
+      }
+    }());
+  }
+
+  /// Both directions of the link to a paired device, for the Devices page.
+  DeviceLinkState linkState(String id) => deviceLinkState(
+    outbound: isDeviceOnline(id),
+    inbound: _hearingFrom.contains(canonicalDeviceId(id)),
+  );
+
+  DeviceClipActivity? clipActivity(String id) => linkTracker.activityFor(id);
 
   void _startLivenessTimer() {
     _livenessTimer?.cancel();
@@ -1033,7 +1133,12 @@ class AppState extends ChangeNotifier {
       outdatedDeviceIds: outdatedDeviceIds,
       verifiedOnlineIds: _verifiedOnlineIds,
     );
-    return clipSender.broadcast(clip, targets);
+    final summary = await clipSender.broadcast(clip, targets);
+    if (summary.outcomes.isNotEmpty) {
+      linkTracker.recordOutcomes(summary.outcomes);
+      notifyListeners();
+    }
+    return summary;
   }
 
   // MARK: - File transfer

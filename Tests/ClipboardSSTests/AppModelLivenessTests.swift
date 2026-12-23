@@ -223,6 +223,80 @@ struct AppModelLivenessStateTests {
         #expect(!model.deviceClockSkewed(id))
     }
 
+    @Test("the address a device last contacted us from is pinged first, and a pong there moves the stored host")
+    func inboundAddressIsNominatedAndVerified() async {
+        let macId = UUID()
+        let device = PairedDevice(id: macId, name: "Phone", host: "10.0.0.9")
+        #expect(AppModel.candidateHosts(for: device, mdnsPeers: [], recentHost: "10.0.0.44") == ["10.0.0.44", "10.0.0.9"])
+        #expect(AppModel.candidateHosts(for: device, mdnsPeers: [], recentHost: "10.0.0.9") == ["10.0.0.9"])
+
+        let report = await AppModel.computeLiveness(
+            devices: [device],
+            mdnsPeers: [],
+            recentHosts: [macId: "10.0.0.44"],
+            ping: { _, host in host == "10.0.0.44" ? .alive : .unverified }
+        )
+        #expect(report.verifiedHosts == [macId: "10.0.0.44"])
+        #expect(AppModel.hostUpdates(devices: [device], report: report) == [macId: "10.0.0.44"])
+    }
+
+    @Test("an inbound address alone never makes a device online")
+    func inboundAddressWithoutPongIsNotOnline() async {
+        let macId = UUID()
+        let report = await AppModel.computeLiveness(
+            devices: [PairedDevice(id: macId, name: "Phone", host: "10.0.0.9")],
+            mdnsPeers: [],
+            recentHosts: [macId: "10.0.0.44"],
+            ping: { _, _ in .unverified }
+        )
+        #expect(report.onlineIds.isEmpty)
+    }
+
+    @Test("link state needs both a pong and a recent authenticated contact to be two-way")
+    @MainActor
+    func linkStateTracksBothDirections() async throws {
+        let id = UUID()
+        let model = try await makeModel(deviceId: id)
+        #expect(model.linkState(for: id) == .offline)
+
+        await model.applyLiveness(LivenessReport(verifiedHosts: [id: "192.0.2.1"]))
+        #expect(model.linkState(for: id) == .sendOnly)
+
+        let now = Date()
+        model.noteAuthenticatedContact(from: id, remoteHost: "192.0.2.1", isClip: true, now: now)
+        #expect(model.linkState(for: id) == .twoWay)
+        #expect(model.clipActivity[id]?.lastReceivedAt == now)
+        #expect(model.recentInboundHosts(now: now) == [id: "192.0.2.1"])
+
+        // The device stops checking in: the inbound half expires, then its address does.
+        model.refreshHearingFrom(now: now.addingTimeInterval(DeviceLink.inboundFreshness + 1))
+        #expect(model.linkState(for: id) == .sendOnly)
+        #expect(model.recentInboundHosts(now: now.addingTimeInterval(DeviceLink.inboundHostLifetime + 1)).isEmpty)
+
+        // A contact from an unpaired id is ignored.
+        let stranger = UUID()
+        model.noteAuthenticatedContact(from: stranger, remoteHost: "192.0.2.7", isClip: false)
+        #expect(model.linkState(for: stranger) == .offline)
+    }
+
+    @Test("clip delivery outcomes are kept per paired device")
+    @MainActor
+    func clipOutcomesAreRecorded() async throws {
+        let id = UUID()
+        let model = try await makeModel(deviceId: id)
+        let now = Date()
+        model.recordClipOutcomes([id: .refused, UUID(): .delivered], now: now)
+        #expect(model.clipActivity == [id: DeviceClipActivity(lastSentAt: now, lastSendOutcome: .refused)])
+    }
+
+    @Test("link-local and loopback sources are not nominated; IPv4-mapped ones are unwrapped")
+    func nominableHosts() {
+        #expect(DeviceLink.nominableHost("192.168.0.9") == "192.168.0.9")
+        #expect(DeviceLink.nominableHost("::ffff:192.168.0.9") == "192.168.0.9")
+        #expect(DeviceLink.nominableHost("fe80::1c2f") == nil)
+        #expect(DeviceLink.nominableHost("127.0.0.1") == nil)
+    }
+
     @Test("a valid pong overrides an mDNS v1 claim: not needsUpdate, sent to the stored host")
     func pongBeatsMdnsVersionClaim() async throws {
         let id = UUID()
@@ -250,4 +324,18 @@ private final class LivenessFakePasteboard: PasteboardClient {
 private actor Probed {
     var hosts: [String] = []
     func record(_ host: String) { hosts.append(host) }
+}
+
+@Suite("Send to devices")
+struct SendToDevicesTests {
+    @Test("a requested send reports why it did not reach every paired device")
+    func sendFailureMessages() {
+        func result(_ success: Int, _ failure: Int) -> ClipSendResult {
+            ClipSendResult(visiblePeerCount: 2, pairedPeerCount: success + failure, successCount: success, failureCount: failure)
+        }
+        #expect(AppModel.sendFailureMessage(result(1, 0)) == nil)
+        #expect(AppModel.sendFailureMessage(result(0, 0)) == "No connected paired device to send to.")
+        #expect(AppModel.sendFailureMessage(result(0, 1)) == "Could not reach the paired device. See Devices.")
+        #expect(AppModel.sendFailureMessage(result(1, 1)) == "Sent to 1, 1 not reachable. See Devices.")
+    }
 }
