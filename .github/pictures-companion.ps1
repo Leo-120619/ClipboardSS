@@ -1,23 +1,18 @@
-. "$PSScriptRoot\pictures.ps1"
-Clear-Desktop
-$exe = Get-ChildItem clipboard_companion/build/windows/x64/runner/Debug -Filter clipboard_companion.exe | Select-Object -First 1
-$app = Start-Process $exe.FullName -PassThru
-Start-Sleep 20
-"RUNNING $(-not $app.HasExited)"
-try { "ID " + (Invoke-WebRequest http://127.0.0.1:51888/v1/id -UseBasicParsing -TimeoutSec 10).Content } catch { "NO ANSWER $_" }
-[System.Windows.Forms.Clipboard]::SetText('Copied for everyone')
-Start-Sleep 3
-Copy-Private 'Only for the password field'
-Start-Sleep 3
-Shot 'Companion1'
-List $app
-# Flutter does not show its buttons to other programs. The window always opens at 10, 10.
-foreach ($place in @(315, 78), @(220, 429), @(308, 138)) {
-  Click-At $place[0] $place[1]
+$folder = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Received'
+New-Item -ItemType Directory -Force $folder | Out-Null
+$file = Join-Path $folder 'my file.pdf'
+Set-Content $file 'x'
+$probe = Join-Path $env:RUNNER_TEMP 'probe.dart'
+Set-Content $probe "import 'dart:io'; Future<void> main(List<String> a) async { await Process.start('explorer.exe', ['/select,', a.single]); }"
+$shell = New-Object -ComObject Shell.Application
+foreach ($path in @($file.Replace('\Received\', '/Received\'), $file)) {
+  "EXPLORER asked for $path"
+  dart run $probe $path
+  Start-Sleep 15
+  foreach ($window in @($shell.Windows())) {
+    "EXPLORER shows $($window.LocationName) $($window.LocationURL)"
+    foreach ($item in @($window.Document.SelectedItems())) { "EXPLORER selected $($item.Path)" }
+    $window.Quit()
+  }
   Start-Sleep 5
-  $count++
-  Shot "Companion$($count + 1)"
 }
-"RUNNING $(-not $app.HasExited)"
-if (-not $app.HasExited) { Stop-Process $app }
-Print-Pictures

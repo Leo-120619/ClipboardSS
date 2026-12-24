@@ -30,15 +30,10 @@ jobs:
         run: |
           export DEVICES_PICTURES="$RUNNER_TEMP/pictures"
           mkdir -p "$DEVICES_PICTURES"
-          perl -0pi -e 's|(let picture = try #require\(ImageRenderer\(content: editor\).cgImage\)\n)|$1        try NSBitmapImageRep(cgImage: picture).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: ProcessInfo.processInfo.environment["DEVICES_PICTURES"]! + "/editor-\\(tool.icon).png"))\n|' Tests/ClipboardSSTests/PhotoEditorRenderTests.swift
-          git diff | cat
-          swift test --filter 'DevicesViewRenderTests|PhotoEditorRenderTests'
-          echo "== with the old flaw"
-          sed -i '' 's/for path in currentState.paths {/for path in currentState.paths where activeTool == .annotate {/' Sources/ClipboardSS/PhotoEditorView.swift
-          DEVICES_PICTURES="$RUNNER_TEMP" swift test --filter PhotoEditorRenderTests || echo "FAILS AS IT SHOULD"
-          git checkout -- Sources Tests
+          swift test --filter 'DevicesViewRenderTests'
           cd "$DEVICES_PICTURES"
-          for picture in codeEnded-dark.png codeEnded-light.png editor-*.png; do
+          ls
+          for picture in devices-*.png mainWindow-*.png; do
             echo "PICTURE $picture"
             base64 -b 3000 -i "$picture"
             echo "PICTURE END"
@@ -127,6 +122,11 @@ jobs:
         if: ${{ matrix.target == 'windows' && !cancelled() }}
         shell: powershell
         run: .github/pictures-companion.ps1
+
+      - name: Test
+        if: ${{ matrix.target == 'windows' && !cancelled() }}
+        working-directory: clipboard_companion
+        run: flutter test
 
   companion:
     name: Flutter companion (tests)
