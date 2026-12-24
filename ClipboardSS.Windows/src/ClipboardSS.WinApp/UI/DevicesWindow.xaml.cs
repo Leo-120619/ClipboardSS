@@ -154,10 +154,17 @@ public partial class DevicesWindow : Wpf.Ui.Controls.FluentWindow
     {
         var path = RowOf<ActivityRow>(sender).SavedPath;
         if (string.IsNullOrEmpty(path)) return;
+        var folder = Path.GetDirectoryName(path);
+        if (!Directory.Exists(folder))
+        {
+            // Explorer would open Documents.
+            _model.ReportError("The file is no longer there.");
+            return;
+        }
         try
         {
             // The file may have been moved since; its folder is still the best place to look.
-            var arguments = File.Exists(path) ? $"/select,\"{path}\"" : $"\"{Path.GetDirectoryName(path)}\"";
+            var arguments = File.Exists(path) ? $"/select,\"{path}\"" : $"\"{folder}\"";
             Process.Start(new ProcessStartInfo("explorer.exe", arguments) { UseShellExecute = true });
         }
         catch (Exception exception)

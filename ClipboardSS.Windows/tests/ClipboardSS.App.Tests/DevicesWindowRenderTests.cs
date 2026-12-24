@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
+using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -62,6 +63,19 @@ public sealed class DevicesWindowRenderTests
         done.Invoke();
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Assert.False(window.IsVisible);
+    });
+
+    [Fact]
+    public Task AFileThatIsGoneWithItsFolderIsNotLookedForElsewhere() => UiThread.RunAsync(async () =>
+    {
+        using var app = new SampleApp();
+        var window = await app.OpenAsync(DevicesPageState.Activity);
+        app.LoseReceivedFiles();
+        IInvokeProvider show = Parts(window).OfType<ButtonAutomationPeer>()
+            .Single(button => button.GetName() == "Show Boarding pass.pdf in its folder");
+        show.Invoke();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Assert.Equal("The file is no longer there.", ((TextBlock)window.FindName("ErrorText")).Text);
     });
 
     /// <summary>What the window shows, at two pixels per unit. Its frame belongs to Windows.</summary>
@@ -209,6 +223,8 @@ public sealed class DevicesWindowRenderTests
             if (state == DevicesPageState.CompareNumbers) await ReceivePairingAsync(PairRevealOutcome.Ok);
             return window;
         }
+
+        public void LoseReceivedFiles() => Directory.Delete(Path.Combine(_directory, "Downloads"), true);
 
         private static async Task<Window> ShowAsync(Window window)
         {
