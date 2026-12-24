@@ -280,5 +280,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void Card_OnSinglePasteRequested(ClipItem clip) => _model.Paste(clip, PasteMode.KeepWindowOpen);
     private void Card_OnDoublePasteRequested(ClipItem clip) => _model.Paste(clip, PasteMode.CloseWindow);
 
-    private sealed record ClipListEntry(string Section, ClipItem Clip, bool IsProminent);
+    private sealed record ClipListEntry(string Section, ClipItem Clip, bool IsProminent)
+    {
+        /// <summary>What a screen reader calls it.</summary>
+        public override string ToString() => Clip.PreviewText;
+    }
 }

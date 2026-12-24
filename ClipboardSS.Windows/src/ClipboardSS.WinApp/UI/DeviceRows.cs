@@ -33,6 +33,9 @@ public abstract class Row<T> : INotifyPropertyChanged
 
     protected virtual void OnShown() { }
 
+    /// <summary>What a screen reader calls the row.</summary>
+    public abstract override string ToString();
+
     protected string When(DateTimeOffset time) => EventTime.Text(time, Now, Clock, MonthDay);
     protected static string Clock(DateTime time) => time.ToString("t", CultureInfo.CurrentCulture);
 
@@ -118,6 +121,7 @@ public sealed class DeviceRow : Row<DeviceSnapshot>
     public string? Address => Value.Device.Host is { } host ? $"Address: {host}" : null;
 
     protected override void OnShown() => Transfers.Show(Value.Transfers, transfer => transfer.Id, Now);
+    public override string ToString() => Name;
 }
 
 /// <summary>A file on its way, inside its device's card.</summary>
@@ -130,6 +134,7 @@ public sealed class TransferRow : Row<DeviceActivity>
     public bool IsStarting => Percent == 0;
     public string ProgressText => IsStarting ? "Starting\u2026" : $"{Percent}%";
     private int Percent => (int)(Value.Progress * 100);
+    public override string ToString() => Title;
 }
 
 /// <summary>One finished entry of the activity: what, to or from where, when, and what went wrong.</summary>
@@ -181,6 +186,8 @@ public sealed class ActivityRow : Row<DeviceActivity>
             return char.ToUpper(text[0], CultureInfo.CurrentCulture) + text[1..];
         }
     }
+
+    public override string ToString() => Title;
 }
 
 /// <summary>A device nearby that can be paired with.</summary>
@@ -197,6 +204,8 @@ public sealed class PeerRow : Row<Peer>
         IsSelected = true;
         Show(Value, Now);
     }
+
+    public override string ToString() => Name;
 }
 
 /// <summary>What the main window says about the devices.</summary>

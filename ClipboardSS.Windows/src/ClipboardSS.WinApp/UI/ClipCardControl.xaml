@@ -30,14 +30,15 @@
                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
             </Border>
 
-            <Grid x:Name="ContentHitArea" Grid.Column="1" Margin="12,0,12,0"
-                  Focusable="True" Cursor="Hand"
+            <!-- Not a panel, which a screen reader would not see. -->
+            <UserControl x:Name="ContentHitArea" Grid.Column="1" Margin="12,0,12,0"
+                  Focusable="True" IsTabStop="True" Cursor="Hand"
                   MouseLeftButtonDown="Content_OnMouseLeftButtonDown"
                   MouseLeftButtonUp="Content_OnMouseLeftButtonUp"
                   KeyDown="Content_OnKeyDown"
                   automation:AutomationProperties.HelpText="Press Enter to paste this clip">
-                <Grid.Style>
-                    <Style TargetType="Grid">
+                <UserControl.Style>
+                    <Style TargetType="UserControl">
                         <Setter Property="Background" Value="Transparent" />
                         <Style.Triggers>
                             <Trigger Property="IsKeyboardFocused" Value="True">
@@ -45,7 +46,7 @@
                             </Trigger>
                         </Style.Triggers>
                     </Style>
-                </Grid.Style>
+                </UserControl.Style>
                 <StackPanel>
                     <DockPanel LastChildFill="True">
                         <ui:SymbolIcon x:Name="PinnedBadge" DockPanel.Dock="Right" Margin="8,2,0,0"
@@ -64,7 +65,7 @@
                     <TextBlock x:Name="MetadataText" Margin="0,6,0,0" FontSize="12"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                 </StackPanel>
-            </Grid>
+            </UserControl>
 
             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top">
                 <ui:Button Style="{StaticResource CardActionButton}" Margin="0"

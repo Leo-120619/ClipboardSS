@@ -1,4 +1,6 @@
 using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -12,18 +14,19 @@ using ClipboardSS.App.Win32;
 using ClipboardSS.Core.Crypto;
 using ClipboardSS.Core.Models;
 using ClipboardSS.Core.Protocol;
+using ClipboardSS.Core.Selection;
 using ClipboardSS.Core.Storage;
 using ClipboardSS.Core.Sync;
 using Wpf.Ui.Appearance;
 
 namespace ClipboardSS.App.Tests;
 
-public enum DevicesPageState { NoDevices, Devices, Activity, Problems, SyncPaused, EnterCode, ShowCode, CodeEnded, CompareNumbers, MainWindow }
+public enum DevicesPageState { NoDevices, Devices, Activity, Problems, SyncPaused, EnterCode, ShowCode, CodeEnded, CompareNumbers, MainWindow, SendTo, ScreenshotText, Preferences }
 
 /// <summary>
-/// Draws the Devices window in every state it can be in. What it says is tested in DeviceRowsTests; this shows
-/// that it can be drawn, since a mistake in XAML only comes to light then. To look at the pictures, set
-/// DEVICES_PICTURES to a folder. Mirrors DevicesViewRenderTests.swift.
+/// Draws the Devices window in every state it can be in, and the other windows. What it says is tested in
+/// DeviceRowsTests; this shows that it can be drawn, since a mistake in XAML only comes to light then. To look
+/// at the pictures, set DEVICES_PICTURES to a folder. Mirrors DevicesViewRenderTests.swift.
 /// </summary>
 public sealed class DevicesWindowRenderTests
 {
@@ -45,8 +48,20 @@ public sealed class DevicesWindowRenderTests
         var picture = Draw(window);
         Assert.True(ColourCount(picture) > 4);
         if (UiThread.TakeBindingErrors() is { Length: > 0 } errors) Assert.Fail(errors);
+        CheckSpokenNames(window);
         if (Environment.GetEnvironmentVariable("DEVICES_PICTURES") is { Length: > 0 } folder)
             Save(picture, Path.Combine(folder, $"{state}-{(isDark ? "dark" : "light")}.png"));
+    });
+
+    [Fact]
+    public Task DoneClosesTheTextOfAScreenshot() => UiThread.RunAsync(async () =>
+    {
+        using var app = new SampleApp();
+        var window = await app.OpenAsync(DevicesPageState.ScreenshotText);
+        IInvokeProvider done = Parts(window).OfType<ButtonAutomationPeer>().Single(button => button.GetName() == "Done");
+        done.Invoke();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Assert.False(window.IsVisible);
     });
 
     /// <summary>What the window shows, at two pixels per unit. Its frame belongs to Windows.</summary>
@@ -61,6 +76,27 @@ public sealed class DevicesWindowRenderTests
         picture.Render(background);
         picture.Render(content);
         return picture;
+    }
+
+    /// <summary>What a screen reader calls the parts of the window.</summary>
+    private static void CheckSpokenNames(Window window)
+    {
+        var parts = Parts(window).ToArray();
+        // An entry of a list that has no name goes by its code: "ClipListEntry { Section = …".
+        Assert.DoesNotContain(parts.Select(part => part.GetName()),
+            name => name.Contains('{') || name.StartsWith("ClipboardSS.", StringComparison.Ordinal));
+        Assert.DoesNotContain(parts.Where(part => part.IsKeyboardFocusable() && part.GetName() == "")
+            .Select(part => $"{part.GetClassName()} {part.GetAutomationId()}"), _ => true);
+        if (window is MainWindow)
+            Assert.Contains(parts, part => part.IsKeyboardFocusable() && part.GetName() == "Text clip: Meet at 7, table for four");
+    }
+
+    private static IEnumerable<AutomationPeer> Parts(Window window)
+    {
+        return WithParts(UIElementAutomationPeer.CreatePeerForElement(window));
+
+        static IEnumerable<AutomationPeer> WithParts(AutomationPeer part) =>
+            (part.GetChildren() ?? []).SelectMany(WithParts).Prepend(part);
     }
 
     private static int ColourCount(BitmapSource picture)
@@ -143,6 +179,21 @@ public sealed class DevicesWindowRenderTests
                     var main = new MainWindow(_model, _settings);
                     _close = main.CloseForExit;
                     return await ShowAsync(main);
+                case DevicesPageState.SendTo:
+                    await ExchangeAsync();
+                    var target = new ShareTargetWindow(_model, ["Boarding pass.pdf", "Holiday video.mov"]);
+                    _close = target.Close;
+                    return await ShowAsync(target);
+                case DevicesPageState.ScreenshotText:
+                    var text = new ScreenshotReviewWindow(_model, SamplePicture.Png(),
+                        [new OcrTextBlock("0", "Meet at 7"), new OcrTextBlock("1", "Table for four")]);
+                    _close = text.Close;
+                    return await ShowAsync(text);
+                case DevicesPageState.Preferences:
+                    var hotKeys = new HotKeyManager();
+                    var preferences = new PreferencesWindow(_settings, hotKeys);
+                    _close = () => { preferences.CloseForExit(); hotKeys.Dispose(); };
+                    return await ShowAsync(preferences);
             }
 
             var window = new DevicesWindow(_model);

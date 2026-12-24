@@ -133,7 +133,7 @@
         <Border Grid.Row="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" />
 
         <Grid Grid.Row="2">
-            <ListBox x:Name="ClipList" Margin="16,8,2,6" Padding="0" BorderThickness="0" Background="Transparent"
+            <ListBox x:Name="ClipList" automation:AutomationProperties.Name="Clips" Margin="16,8,2,6" Padding="0" BorderThickness="0" Background="Transparent"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                      ScrollViewer.CanContentScroll="True"
                      VirtualizingPanel.ScrollUnit="Pixel"

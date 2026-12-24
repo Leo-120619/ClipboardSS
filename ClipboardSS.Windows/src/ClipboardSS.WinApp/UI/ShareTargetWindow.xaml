@@ -26,7 +26,8 @@
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
                             <ui:Button Margin="0,0,0,8" Padding="14" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                                       Tag="{Binding Id}" Click="Target_OnClick">
+                                       Tag="{Binding Id}" Click="Target_OnClick" AutomationProperties.Name="{Binding Name}"
+                                       AutomationProperties.HelpText="{Binding StatusLabel}">
                                 <StackPanel>
                                     <TextBlock FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="{Binding Name}" />
                                     <TextBlock Margin="0,3,0,0" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"><Run

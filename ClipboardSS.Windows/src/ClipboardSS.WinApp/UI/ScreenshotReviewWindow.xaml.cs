@@ -46,6 +46,9 @@ public partial class ScreenshotReviewWindow : Wpf.Ui.Controls.FluentWindow
         Close();
     }
 
+    /// <summary>IsCancel alone closes only a window that was opened as a dialog.</summary>
+    private void Done_OnClick(object sender, RoutedEventArgs args) => Close();
+
     private void LanguageSettings_OnClick(object sender, RoutedEventArgs args) =>
         Process.Start(new ProcessStartInfo("ms-settings:regionlanguage") { UseShellExecute = true });
 

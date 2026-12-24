@@ -21,7 +21,7 @@
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                 <ui:Button x:Name="CopyButton" Margin="0,0,8,0" MinWidth="130" Height="36" Appearance="Primary"
                         Content="Copy Selection" Click="Copy_OnClick" />
-                <ui:Button MinWidth="80" Height="36" Content="Done" IsCancel="True" />
+                <ui:Button MinWidth="80" Height="36" Content="Done" IsCancel="True" Click="Done_OnClick" />
             </StackPanel>
             <StackPanel>
                 <TextBlock Text="Screenshot Text" FontSize="19" FontWeight="SemiBold" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
@@ -35,14 +35,14 @@
         <Grid Grid.Row="3" Margin="18">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="1" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="300" />
             </Grid.ColumnDefinitions>
             <Border Background="{DynamicResource ControlFillColorSecondaryBrush}" CornerRadius="8" Padding="8" BorderThickness="1" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
                 <Image x:Name="ScreenshotImage" Stretch="Uniform" />
             </Border>
             
-            <Border Grid.Column="1" Margin="16,0" Background="{DynamicResource DividerStrokeColorDefaultBrush}" />
+            <Border Grid.Column="1" Width="1" Margin="16,0" Background="{DynamicResource DividerStrokeColorDefaultBrush}" />
             
             <DockPanel Grid.Column="2">
                 <StackPanel DockPanel.Dock="Top">
@@ -53,11 +53,13 @@
                             Content="Open language settings" Click="LanguageSettings_OnClick" />
                 </StackPanel>
                 <ListBox x:Name="BlocksList" SelectionMode="Multiple" DisplayMemberPath="Text"
+                         AutomationProperties.Name="Recognized text"
                          SelectionChanged="BlocksList_OnSelectionChanged" Background="Transparent" BorderThickness="0">
                     <ListBox.ItemContainerStyle>
                         <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
                             <Setter Property="Padding" Value="9,7" />
                             <Setter Property="Margin" Value="0,0,0,5" />
+                            <Setter Property="AutomationProperties.Name" Value="{Binding Text}" />
                         </Style>
                     </ListBox.ItemContainerStyle>
                 </ListBox>

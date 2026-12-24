@@ -24,9 +24,12 @@ public sealed class ShortcutRecorderControl : Button
 
     public ShortcutRecorderControl()
     {
+        // The style of the app's buttons does not reach a class derived from Button by itself.
+        SetResourceReference(StyleProperty, typeof(Button));
         MinHeight = 44;
         MinWidth = 220;
         Padding = new Thickness(12, 0, 12, 0);
+        HorizontalAlignment = HorizontalAlignment.Stretch;
         HorizontalContentAlignment = HorizontalAlignment.Left;
         AutomationProperties.SetHelpText(this, "Activate, then press a shortcut containing at least one modifier key.");
         UpdateContent();
