@@ -8,6 +8,10 @@ enum ClipDeliveryOutcome {
   refused,
   needsUpdate,
   clockOutOfSync,
+
+  /// It answered, but could not take the clip: too large, unreadable, or an error
+  /// there.
+  rejected,
   unreachable;
 
   /// Why it did not arrive; null when it did.
@@ -17,6 +21,7 @@ enum ClipDeliveryOutcome {
       'Sync is paused there, or it is no longer paired with this device.',
     ClipDeliveryOutcome.needsUpdate => 'ClipboardSS needs an update there.',
     ClipDeliveryOutcome.clockOutOfSync => 'The clocks are out of sync.',
+    ClipDeliveryOutcome.rejected => 'It could not be saved there.',
     ClipDeliveryOutcome.unreachable => 'It could not be reached.',
   };
 }
@@ -173,6 +178,7 @@ class DeviceLinkTracker {
       check,
       reachableSince: stillReachable ? known?.reachableSince : null,
       misses: misses,
+      missingSince: known?.missingSince ?? now,
     );
   }
 
@@ -184,7 +190,20 @@ class DeviceLinkTracker {
       if (entry.value.reachableSince != null) entry.key,
   };
 
+  /// Whether a device reaches us.
   bool isHeard(String deviceId) => _heard.contains(canonicalDeviceId(deviceId));
+
+  /// While a device is unreachable, only a contact made since it stopped answering
+  /// says that it still reaches us. One that left the network checked in just
+  /// before that.
+  bool _isHeardAt(String id, DateTime lastContact, DateTime now) {
+    final outbound = _outbound[id];
+    final missingSince = outbound?.reachableSince == null
+        ? outbound?.missingSince
+        : null;
+    return now.difference(lastContact) <= inboundFreshness &&
+        (missingSince == null || lastContact.isAfter(missingSince));
+  }
 
   /// Whether it is too early to call the link one-way or down: the first check
   /// has not ended, or the device answered it only just now and has had no time
@@ -204,7 +223,7 @@ class DeviceLinkTracker {
   bool refresh(DateTime now) {
     final heard = {
       for (final entry in _lastContact.entries)
-        if (now.difference(entry.value) <= inboundFreshness) entry.key,
+        if (_isHeardAt(entry.key, entry.value, now)) entry.key,
     };
     final both = heard.intersection(reachableIds);
     final changed =
@@ -251,5 +270,13 @@ class _Outbound {
   final int check;
   final DateTime? reachableSince;
   final int misses;
-  const _Outbound(this.check, {this.reachableSince, this.misses = 0});
+
+  /// When the first of these misses was noted.
+  final DateTime? missingSince;
+  const _Outbound(
+    this.check, {
+    this.reachableSince,
+    this.misses = 0,
+    this.missingSince,
+  });
 }

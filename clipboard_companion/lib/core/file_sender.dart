@@ -42,9 +42,9 @@ String fileRefusalMessage(
   (429, _) =>
     '$deviceName is already receiving several files. Try again when they finish.',
   (404, _) => '$deviceName stopped receiving the file. Send it again.',
-  (422, 'hashMismatch') =>
+  (400, 'badSize') || (422, 'hashMismatch') =>
     'The file changed while it was being sent. Send it again.',
-  (422, _) => '$deviceName could not save the file.',
+  (400, 'writeFailed') || (422, _) => '$deviceName could not save the file.',
   _ => '$deviceName could not accept the file (error $statusCode).',
 };
 

@@ -117,6 +117,25 @@ void main() {
       expect(tracker.isReachable(id), isFalse);
     });
 
+    test('a device that left is not said to still reach this one', () {
+      check(0, answered: true);
+      tracker.noteContact(id, '10.0.0.44', at(4));
+      check(5, answered: false);
+      tracker.refresh(at(5));
+      expect(tracker.isHeard(id), isTrue, reason: 'one lost packet');
+      check(10, answered: false);
+      tracker.refresh(at(10));
+      expect(tracker.isHeard(id), isFalse);
+
+      // It does reach this one: something is in the way in the other direction.
+      tracker.noteContact(id, '10.0.0.44', at(11));
+      tracker.refresh(at(11));
+      expect(tracker.isHeard(id), isTrue);
+      check(15, answered: false);
+      tracker.refresh(at(15));
+      expect(tracker.isHeard(id), isTrue);
+    });
+
     test('a definite miss counts at once', () {
       check(0, answered: true);
       check(5, answered: false, definite: true);

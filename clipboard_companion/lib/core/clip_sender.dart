@@ -132,7 +132,7 @@ class ClipSender {
         401 => ClipDeliveryOutcome.refused,
         _ when isStaleResponse(response.statusCode, response.body) =>
           ClipDeliveryOutcome.clockOutOfSync,
-        _ => ClipDeliveryOutcome.unreachable,
+        _ => ClipDeliveryOutcome.rejected,
       };
     } catch (e) {
       developer.log('Error sending to ${peer.name}: $e', name: 'ClipSender');

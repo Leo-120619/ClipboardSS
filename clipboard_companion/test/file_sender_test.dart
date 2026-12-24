@@ -437,4 +437,56 @@ void main() {
       );
     });
   });
+
+  /// The same cases are in FileTransferFailureTests.swift and SyncCoreTests.cs.
+  test('a refused file is explained', () {
+    const cases = [
+      (401, 'paused', 'Sync is paused on Mac.'),
+      (
+        401,
+        'unpaired',
+        'Mac is no longer paired with this device. Unpair it here, then pair again.',
+      ),
+      (
+        401,
+        null,
+        'Mac refused it: sync is paused there, or it is no longer paired with this device.',
+      ),
+      (400, 'tooLarge', 'There is not enough free space on Mac.'),
+      (
+        400,
+        'badSize',
+        'The file changed while it was being sent. Send it again.',
+      ),
+      (
+        422,
+        'hashMismatch',
+        'The file changed while it was being sent. Send it again.',
+      ),
+      (422, 'error', 'Mac could not save the file.'),
+      (400, 'writeFailed', 'Mac could not save the file.'),
+      (404, 'unknown', 'Mac stopped receiving the file. Send it again.'),
+      (
+        429,
+        null,
+        'Mac is already receiving several files. Try again when they finish.',
+      ),
+      (500, null, 'Mac could not accept the file (error 500).'),
+    ];
+    for (final (statusCode, status, expected) in cases) {
+      expect(fileRefusalMessage(statusCode, status, 'Mac'), expected);
+    }
+  });
+
+  test('a failed send is explained', () {
+    expect(fileSendFailureMessage(FileSendException('Why.'), 'Mac'), 'Why.');
+    expect(
+      fileSendFailureMessage(const FileSystemException('gone'), 'Mac'),
+      'The file could not be read.',
+    );
+    expect(
+      fileSendFailureMessage(const SocketException('reset'), 'Mac'),
+      'The connection to Mac was lost. Open ClipboardSS on it, then send the file again.',
+    );
+  });
 }

@@ -48,8 +48,8 @@ void main() {
       ),
     ]);
 
-    expect(result.outcomes, {pairedId: ClipDeliveryOutcome.unreachable});
-    expect(result.message, 'Not sent to Mac. It could not be reached.');
+    expect(result.outcomes, {pairedId: ClipDeliveryOutcome.rejected});
+    expect(result.message, 'Not sent to Mac. It could not be saved there.');
   });
 
   test('broadcast wraps IPv6 literal hosts in URLs', () async {
@@ -84,6 +84,37 @@ void main() {
 
     expect(result.message, 'Sent to Mac.');
     expect(observedUrl, Uri.parse('http://[fe80::1]:8080/v1/clip'));
+  });
+
+  test('a device that answers but cannot take a clip was reached', () async {
+    SharedPreferences.setMockInitialValues({});
+    final pairedStore = PairedDeviceStore(
+      await SharedPreferences.getInstance(),
+      keyStorage: FakePairKeyStorage(),
+    );
+    const peerId = '550e8400-e29b-41d4-a716-446655440000';
+    await pairedStore.addDevice(
+      PairedDevice(id: peerId, name: 'Mac'),
+      SecretKey(List<int>.filled(32, 1)),
+    );
+    // Too large, or not a readable image.
+    for (final status in [413, 400]) {
+      final sender = ClipSender(
+        identity: DeviceIdentity(
+          id: '4d967c79-47dc-4e1f-a3bd-d3160b082da7',
+          name: 'Android',
+        ),
+        pairedStore: pairedStore,
+        client: MockClient((_) async => http.Response('Bad Request', status)),
+      );
+      final result = await sender.broadcast(_clip(), [
+        Peer(id: peerId, name: 'Mac', host: '10.0.0.2', port: 51888),
+      ]);
+      expect(result.outcomes, {
+        peerId: ClipDeliveryOutcome.rejected,
+      }, reason: '$status');
+      expect(result.message, 'Not sent to Mac. It could not be saved there.');
+    }
   });
 
   test('broadcast bounds stalled HTTP requests', () async {
