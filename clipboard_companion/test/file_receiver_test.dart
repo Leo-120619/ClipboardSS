@@ -871,7 +871,10 @@ void main() {
             receive([1]),
             receive([2]),
           ]),
-          createFile: (path) => _SlowToRename(Zone.root.run(() => File(path))),
+          createFile: (path) {
+            final file = Zone.root.run(() => File(path));
+            return path.endsWith('.part') ? _SlowToRename(file) : file;
+          },
         );
         expect(
           {
@@ -884,7 +887,9 @@ void main() {
     );
 
     test('a hash read failure at finish returns 422 error', () async {
-      final r = await makeRobust();
+      final r = await makeRobust(
+        fileHasher: (_) async => throw const FileSystemException('gone'),
+      );
       final t = await prepareTransfer(
         data: [1, 2, 3, 4],
         chunkSize: 4,
@@ -893,7 +898,6 @@ void main() {
       );
       await r.receiver.handleOffer(t.offer);
       await r.receiver.handleChunk(t.transferId, 0, t.chunks[0]);
-      await File('${r.transfers.path}/${t.transferId}.part').delete();
       final response = await r.receiver.handleFinish(
         await finishFor(t.transferId),
       );

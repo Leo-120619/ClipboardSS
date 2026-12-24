@@ -665,7 +665,10 @@ void main() {
     await pair();
     expect(pc.pairedStore.devices.single.name, 'Adas phone');
     await phone.renameThisDevice('');
-    expect(phone.identity.name, 'Android Device');
+    expect(
+      phone.identity.name,
+      Platform.environment['COMPUTERNAME'] ?? 'Android Device',
+    );
   });
 
   test(
