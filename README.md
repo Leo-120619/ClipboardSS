@@ -1,7 +1,7 @@
 # ClipboardSS
 
-[![OS Support](https://img.shields.io/badge/OS-macOS%2013.0%2B-blue?style=flat-square)](https://developer.apple.com/macos/)
-[![Swift Version](https://img.shields.io/badge/Swift-5.9%2B-orange?style=flat-square)](https://swift.org)
+[![OS Support](https://img.shields.io/badge/OS-macOS%2014.0%2B-blue?style=flat-square)](https://developer.apple.com/macos/)
+[![Swift Version](https://img.shields.io/badge/Swift-6.1%2B-orange?style=flat-square)](https://swift.org)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?style=flat-square&logo=github-sponsors)](https://github.com/sponsors/Leo-120619)
 [![Buy Me A Coffee](https://img.shields.io/badge/Donate-Buy%20Me%20A%20Coffee-ffdd00?style=flat-square&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/Leo120619)
@@ -46,7 +46,7 @@ Configure a global hotkey to capture screen regions. Captured images open in an 
 
 ## Technical Stack & Privacy
 
-- **100% Offline & Private**: All clipboard monitoring, flat-file database storage, and OCR processing occur locally on your machine. No telemetry or network requests are executed.
+- **Local & Private**: All clipboard monitoring, flat-file database storage, and OCR processing occur locally on your machine. There is no telemetry, no account, and no server. If you pair devices, clips and files travel directly between them over your local network, end-to-end encrypted (see [docs/wire-protocol.md](docs/wire-protocol.md)).
 - **System OCR Engine**: Powered by Apple's Vision Framework (`VNRecognizeTextRequest`) for secure text recognition.
 - **Modular SPM Project**: Separated into `ClipboardCore` (database and data structures) and `ClipboardSS` (UI views, overlays, window controllers, and Carbon-based hotkey listeners).
 
@@ -55,9 +55,8 @@ Configure a global hotkey to capture screen regions. Captured images open in an 
 ## Getting Started
 
 ### Requirements
-- macOS 13.0 or later.
-- Xcode 15.0 or later.
-- Swift SDK 5.9 or later.
+- macOS 14.0 or later.
+- Xcode 16.3 or later (Swift 6.1).
 
 A full Xcode install is required — the Command Line Tools alone are not enough, since
 they ship neither `xcodebuild` nor the SwiftUI macro plugin. You do **not** need to run
@@ -88,7 +87,7 @@ To compile a production-ready application bundle:
    open /Applications/ClipboardSS.app
    ```
 
-*Note: Code signing is set to ad-hoc by default. Set the `CODESIGN_IDENTITY` environment variable before executing the build script to use a development certificate.*
+*Note: The keys of paired devices are kept in a keychain that macOS only opens to an app signed by this project's team, so the script signs with that team's Developer ID certificate (or another identity of the same team, set in `CODESIGN_IDENTITY`). Without the certificate, `CODESIGN_IDENTITY=- scripts/build_app.sh` signs ad hoc: enough to check that the app builds, but it cannot pair devices.*
 
 ---
 
