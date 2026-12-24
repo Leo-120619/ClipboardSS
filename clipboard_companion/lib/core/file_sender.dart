@@ -13,26 +13,61 @@ import 'file_transfer_models.dart';
 import 'models.dart';
 import 'paired_device_store.dart';
 
+/// A send that did not go through; [message] is meant for the user.
 class FileSendException implements Exception {
   final String message;
   FileSendException(this.message);
   @override
-  String toString() => 'FileSendException: $message';
+  String toString() => message;
 }
 
-class FileSendCancelledException implements Exception {}
+class FileSendCancelledException implements Exception {
+  /// The other device stopped it, not this one.
+  final bool byReceiver;
+  FileSendCancelledException({this.byReceiver = false});
+}
+
+/// What to tell the user when [deviceName] answers a file request with an error.
+String fileRefusalMessage(
+  int statusCode,
+  String? status,
+  String deviceName,
+) => switch ((statusCode, status)) {
+  (401, 'paused') => 'Sync is paused on $deviceName.',
+  (401, 'unpaired') =>
+    '$deviceName is no longer paired with this device. Unpair it here, then pair again.',
+  (401, _) =>
+    '$deviceName refused it: sync is paused there, or it is no longer paired with this device.',
+  (400, 'tooLarge') => 'There is not enough free space on $deviceName.',
+  (429, _) =>
+    '$deviceName is already receiving several files. Try again when they finish.',
+  (404, _) => '$deviceName stopped receiving the file. Send it again.',
+  (422, 'hashMismatch') =>
+    'The file changed while it was being sent. Send it again.',
+  (422, _) => '$deviceName could not save the file.',
+  _ => '$deviceName could not accept the file (error $statusCode).',
+};
+
+/// Why sending a file to [deviceName] failed, in words for the user.
+String fileSendFailureMessage(
+  Object error,
+  String deviceName,
+) => switch (error) {
+  FileSendException(:final message) => message,
+  FileSystemException() => 'The file could not be read.',
+  _ =>
+    'The connection to $deviceName was lost. Open ClipboardSS on it, then send the file again.',
+};
 
 /// A request got no answer within its timeout.
 class _RequestTimeoutException extends FileSendException {
-  _RequestTimeoutException(super.message);
+  _RequestTimeoutException(String deviceName)
+    : super('$deviceName did not answer in time. Send the file again.');
 }
 
 /// The peer runs another wire protocol version (advertised, or answered 426).
 class FileSendNeedsUpdateException extends FileSendException {
   FileSendNeedsUpdateException() : super(updateOtherDeviceMessage);
-
-  @override
-  String toString() => updateOtherDeviceMessage;
 }
 
 /// The peer answered `400 {"status":"stale"}`: its clock disagrees with ours.
@@ -40,9 +75,6 @@ class FileSendClockOutOfSyncException extends FileSendException {
   final String deviceName;
   FileSendClockOutOfSyncException(this.deviceName)
     : super(clockOutOfSyncMessage([deviceName]));
-
-  @override
-  String toString() => message;
 }
 
 /// How a send ended when it did not throw.
@@ -87,7 +119,9 @@ class FileSender {
     bool Function()? isCancelled,
   }) async {
     final key = await pairedStore.getKey(peer.id);
-    if (key == null) throw FileSendException('not paired');
+    if (key == null) {
+      throw FileSendException('${peer.name} is not paired with this device.');
+    }
     if (peer.needsUpdate) throw FileSendNeedsUpdateException();
 
     const chunkSize = FileTransferConstants.chunkSize;
@@ -248,14 +282,23 @@ class FileSender {
           )
           .timeout(timeout ?? requestTimeout);
     } on TimeoutException {
-      throw _RequestTimeoutException('$path timed out');
+      throw _RequestTimeoutException(peer.name);
     }
     if (response.statusCode == 426) throw FileSendNeedsUpdateException();
     if (isStaleResponse(response.statusCode, response.body)) {
       throw FileSendClockOutOfSyncException(peer.name);
     }
+    if (response.statusCode == 410) {
+      throw FileSendCancelledException(byReceiver: true);
+    }
     if (response.statusCode != 200) {
-      throw FileSendException('$path returned ${response.statusCode}');
+      throw FileSendException(
+        fileRefusalMessage(
+          response.statusCode,
+          responseStatus(response.body),
+          peer.name,
+        ),
+      );
     }
   }
 

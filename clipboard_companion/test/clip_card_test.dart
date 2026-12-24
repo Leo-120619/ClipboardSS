@@ -36,7 +36,7 @@ void main() {
     expect(find.text('Image'), findsOneWidget);
     expect(find.byIcon(Icons.copy_rounded), findsOneWidget);
     expect(find.byIcon(Icons.delete_outline_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.keyboard_return_rounded), findsOneWidget);
+    expect(find.byTooltip('Send to paired devices'), findsOneWidget);
   });
 
   testWidgets('clip source name truncates in narrow cards with actions', (

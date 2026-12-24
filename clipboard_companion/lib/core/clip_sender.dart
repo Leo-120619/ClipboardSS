@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:developer' as developer;
+import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
 import 'models.dart';
 import 'paired_device_store.dart';
@@ -7,44 +8,51 @@ import 'crypto_utils.dart';
 import 'device_link.dart';
 
 class ClipSendSummary {
-  final int successCount;
-  final int failureCount;
-  final int skippedUnpairedCount;
-  final bool hasVisiblePeers;
-
   /// Nothing was sent because the user has paused sync.
   final bool syncPaused;
 
-  /// Paired peers skipped or refused (426) because they run another protocol version.
-  final int needsUpdateCount;
-
-  /// Names of peers that refused the clip as stale: their clock disagrees with ours.
-  final List<String> clockOutOfSyncPeerNames;
-
-  /// How the send to each paired peer ended, by canonical device id.
+  /// How the send to each paired device ended, by canonical device id.
   final Map<String, ClipDeliveryOutcome> outcomes;
 
+  /// The names of those devices, by canonical device id.
+  final Map<String, String> names;
+
   const ClipSendSummary({
-    required this.successCount,
-    required this.failureCount,
-    required this.skippedUnpairedCount,
-    required this.hasVisiblePeers,
-    this.needsUpdateCount = 0,
-    this.clockOutOfSyncPeerNames = const [],
     this.outcomes = const {},
+    this.names = const {},
     this.syncPaused = false,
   });
 
-  const ClipSendSummary.paused()
-    : this(
-        successCount: 0,
-        failureCount: 0,
-        skippedUnpairedCount: 0,
-        hasVisiblePeers: false,
-        syncPaused: true,
-      );
+  const ClipSendSummary.paused() : this(syncPaused: true);
 
-  bool get hasPairedTargets => successCount + failureCount > 0;
+  int count(ClipDeliveryOutcome outcome) =>
+      outcomes.values.where((o) => o == outcome).length;
+
+  /// What to tell the user after they sent something.
+  String get message {
+    if (syncPaused) return 'Sync is paused. Resume it to send.';
+    if (outcomes.isEmpty) {
+      return 'There is no device to send to. Add or resume one in Devices.';
+    }
+    return [
+      for (final outcome in ClipDeliveryOutcome.values)
+        if (count(outcome) > 0)
+          switch (outcome.failureMessage) {
+            null => 'Sent to ${_namesWith(outcome)}.',
+            final reason => 'Not sent to ${_namesWith(outcome)}. $reason',
+          },
+    ].join(' ');
+  }
+
+  /// "A", "A and B", "A, B and C".
+  String _namesWith(ClipDeliveryOutcome outcome) {
+    final list = [
+      for (final entry in outcomes.entries)
+        if (entry.value == outcome) names[entry.key] ?? 'another device',
+    ];
+    if (list.length == 1) return list.single;
+    return '${list.sublist(0, list.length - 1).join(', ')} and ${list.last}';
+  }
 }
 
 class ClipSender {
@@ -60,98 +68,75 @@ class ClipSender {
     this.requestTimeout = const Duration(seconds: 10),
   }) : _client = client ?? http.Client();
 
+  /// Sends [clip] to every paired peer at once, so that one that does not answer
+  /// does not hold up the others.
   Future<ClipSendSummary> broadcast(ClipPayload clip, List<Peer> peers) async {
-    final targets = peers
-        .where((p) => canonicalDeviceId(p.id) != identity.id)
-        .toList();
-    if (targets.isEmpty) {
-      return const ClipSendSummary(
-        successCount: 0,
-        failureCount: 0,
-        skippedUnpairedCount: 0,
-        hasVisiblePeers: false,
-      );
-    }
-
-    var successCount = 0;
-    var failureCount = 0;
-    var skippedUnpairedCount = 0;
-    var needsUpdateCount = 0;
-    final clockOutOfSync = <String>[];
-    final outcomes = <String, ClipDeliveryOutcome>{};
-    for (final peer in targets) {
-      final peerId = canonicalDeviceId(peer.id);
+    final targets = <Peer>[];
+    final keys = <SecretKey>[];
+    for (final peer in peers) {
+      if (canonicalDeviceId(peer.id) == identity.id) continue;
       final key = await pairedStore.getKey(peer.id);
-      if (key == null) {
-        skippedUnpairedCount += 1;
-        continue;
-      }
-      if (peer.needsUpdate) {
-        needsUpdateCount += 1;
-        outcomes[peerId] = ClipDeliveryOutcome.needsUpdate;
-        continue;
-      }
-
-      try {
-        final envelope = await CryptoEnvelopeUtils.seal(
-          clip,
-          purpose: EnvelopePurpose.clip,
-          sourceDeviceId: identity.id,
-          recipientDeviceId: peer.id,
-          pairKey: key,
-        );
-        final envelopeData = jsonEncode(envelope.toJson());
-
-        final uri = Uri(
-          scheme: 'http',
-          host: peer.host,
-          port: peer.port,
-          path: '/v1/clip',
-        );
-        final response = await _client
-            .post(
-              uri,
-              headers: {'Content-Type': 'application/json'},
-              body: envelopeData,
-            )
-            .timeout(requestTimeout);
-
-        if (response.statusCode == 200) {
-          successCount += 1;
-          outcomes[peerId] = ClipDeliveryOutcome.delivered;
-        } else {
-          failureCount += 1;
-          if (response.statusCode == 426) {
-            needsUpdateCount += 1;
-            outcomes[peerId] = ClipDeliveryOutcome.needsUpdate;
-          } else if (isStaleResponse(response.statusCode, response.body)) {
-            clockOutOfSync.add(peer.name);
-            outcomes[peerId] = ClipDeliveryOutcome.clockOutOfSync;
-          } else if (response.statusCode == 401) {
-            outcomes[peerId] = ClipDeliveryOutcome.refused;
-          } else {
-            outcomes[peerId] = ClipDeliveryOutcome.unreachable;
-          }
-          developer.log(
-            'Failed to send to ${peer.name}: ${response.statusCode}',
-            name: 'ClipSender',
-          );
-        }
-      } catch (e) {
-        failureCount += 1;
-        outcomes[peerId] = ClipDeliveryOutcome.unreachable;
-        developer.log('Error sending to ${peer.name}: $e', name: 'ClipSender');
-      }
+      if (key == null) continue;
+      targets.add(peer);
+      keys.add(key);
     }
-
+    final outcomes = await Future.wait([
+      for (var i = 0; i < targets.length; i++) _send(clip, targets[i], keys[i]),
+    ]);
     return ClipSendSummary(
-      successCount: successCount,
-      failureCount: failureCount,
-      skippedUnpairedCount: skippedUnpairedCount,
-      hasVisiblePeers: true,
-      needsUpdateCount: needsUpdateCount,
-      clockOutOfSyncPeerNames: clockOutOfSync,
-      outcomes: outcomes,
+      outcomes: {
+        for (var i = 0; i < targets.length; i++)
+          canonicalDeviceId(targets[i].id): outcomes[i],
+      },
+      names: {
+        for (final peer in targets) canonicalDeviceId(peer.id): peer.name,
+      },
     );
+  }
+
+  Future<ClipDeliveryOutcome> _send(
+    ClipPayload clip,
+    Peer peer,
+    SecretKey key,
+  ) async {
+    if (peer.needsUpdate) return ClipDeliveryOutcome.needsUpdate;
+    try {
+      final envelope = await CryptoEnvelopeUtils.seal(
+        clip,
+        purpose: EnvelopePurpose.clip,
+        sourceDeviceId: identity.id,
+        recipientDeviceId: peer.id,
+        pairKey: key,
+      );
+      final response = await _client
+          .post(
+            Uri(
+              scheme: 'http',
+              host: peer.host,
+              port: peer.port,
+              path: '/v1/clip',
+            ),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(envelope.toJson()),
+          )
+          .timeout(requestTimeout);
+      if (response.statusCode != 200) {
+        developer.log(
+          'Failed to send to ${peer.name}: ${response.statusCode}',
+          name: 'ClipSender',
+        );
+      }
+      return switch (response.statusCode) {
+        200 => ClipDeliveryOutcome.delivered,
+        426 => ClipDeliveryOutcome.needsUpdate,
+        401 => ClipDeliveryOutcome.refused,
+        _ when isStaleResponse(response.statusCode, response.body) =>
+          ClipDeliveryOutcome.clockOutOfSync,
+        _ => ClipDeliveryOutcome.unreachable,
+      };
+    } catch (e) {
+      developer.log('Error sending to ${peer.name}: $e', name: 'ClipSender');
+      return ClipDeliveryOutcome.unreachable;
+    }
   }
 }

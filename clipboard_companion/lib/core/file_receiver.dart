@@ -17,7 +17,13 @@ import 'volume_free_space.dart';
 class FileTransferReceiveEvent {
   final String type; // started | progress | completed | failed | cancelled
   final String transferId;
+
+  /// The paired device the file comes from.
+  final String sourceDeviceId;
   final String? fileName;
+
+  /// The size announced for the whole file ('started' only).
+  final int? fileSize;
   final int received;
   final int total;
   final String? path;
@@ -26,7 +32,9 @@ class FileTransferReceiveEvent {
   FileTransferReceiveEvent(
     this.type,
     this.transferId, {
+    required this.sourceDeviceId,
     this.fileName,
+    this.fileSize,
     this.received = 0,
     this.total = 0,
     this.path,
@@ -39,7 +47,18 @@ class FileTransferReceiveEvent {
 class FileTransferResponse {
   final int statusCode;
   final Map<String, dynamic> body;
-  FileTransferResponse(this.statusCode, this.body);
+
+  /// The request opened with the sender's pair key and is not a replay, whatever
+  /// the answer: the sender is there and is who it says.
+  final bool authenticated;
+  FileTransferResponse(
+    this.statusCode,
+    this.body, {
+    this.authenticated = false,
+  });
+
+  FileTransferResponse asAuthenticated() =>
+      FileTransferResponse(statusCode, body, authenticated: true);
 }
 
 enum _WriteOutcome { written, alreadyReceived, failed }
@@ -179,6 +198,19 @@ class FileReceiver {
     'minVersion': wireProtocolVersion,
   });
 
+  /// Envelopes that opened and passed the replay check while being handled.
+  final _authenticated = <ClipEnvelope>{};
+
+  Future<FileTransferResponse> _markAuthenticated(
+    ClipEnvelope envelope,
+    Future<FileTransferResponse> Function(ClipEnvelope envelope) handle,
+  ) async {
+    final response = await handle(envelope);
+    return _authenticated.remove(envelope)
+        ? response.asAuthenticated()
+        : response;
+  }
+
   /// Runs only after a successful AEAD open, before any session change.
   FileTransferResponse? _replayRejection(
     ClipEnvelope envelope,
@@ -191,14 +223,20 @@ class FileReceiver {
         sentAt: sentAtOf(json),
       ),
     );
-    if (rejection == null) return null;
+    if (rejection == null) {
+      _authenticated.add(envelope);
+      return null;
+    }
     final (status, body) = rejection;
     return FileTransferResponse(status, body);
   }
 
   // MARK: - Offer
 
-  Future<FileTransferResponse> handleOffer(ClipEnvelope envelope) async {
+  Future<FileTransferResponse> handleOffer(ClipEnvelope envelope) =>
+      _markAuthenticated(envelope, _handleOffer);
+
+  Future<FileTransferResponse> _handleOffer(ClipEnvelope envelope) async {
     if (envelope.v != wireProtocolVersion) return _upgradeRequired();
     final key = await pairedStore.getKey(envelope.sourceDeviceId);
     if (key == null) return FileTransferResponse(401, {'status': 'unpaired'});
@@ -284,7 +322,9 @@ class FileReceiver {
         FileTransferReceiveEvent(
           'started',
           offer.transferId,
+          sourceDeviceId: source,
           fileName: fileName,
+          fileSize: offer.fileSize,
           total: offer.chunkCount,
         ),
       );
@@ -316,8 +356,9 @@ class FileReceiver {
       return FileTransferResponse(410, {'status': 'cancelled'});
     }
     final session = _sessions[transferId];
-    if (session == null)
+    if (session == null) {
       return FileTransferResponse(404, {'status': 'unknown'});
+    }
 
     if (chunkIndex < 0 || chunkIndex >= session.offer.chunkCount) {
       return FileTransferResponse(400, {'status': 'badIndex'});
@@ -380,6 +421,7 @@ class FileReceiver {
       FileTransferReceiveEvent(
         'progress',
         transferId,
+        sourceDeviceId: session.sourceDeviceId,
         received: session.received.length,
         total: session.offer.chunkCount,
       ),
@@ -392,7 +434,10 @@ class FileReceiver {
 
   // MARK: - Finish
 
-  Future<FileTransferResponse> handleFinish(ClipEnvelope envelope) async {
+  Future<FileTransferResponse> handleFinish(ClipEnvelope envelope) =>
+      _markAuthenticated(envelope, _handleFinish);
+
+  Future<FileTransferResponse> _handleFinish(ClipEnvelope envelope) async {
     if (envelope.v != wireProtocolVersion) return _upgradeRequired();
     final key = await pairedStore.getKey(envelope.sourceDeviceId);
     if (key == null) return FileTransferResponse(401, {'status': 'unpaired'});
@@ -419,6 +464,9 @@ class FileReceiver {
     // Another paired device must not learn of, or finish, this device's
     // transfer.
     final session = _sessions[finish.transferId];
+    if (session == null && _cancelled.containsKey(finish.transferId)) {
+      return FileTransferResponse(410, {'status': 'cancelled'});
+    }
     if (session == null || session.sourceDeviceId != envelope.sourceDeviceId) {
       return FileTransferResponse(404, {'status': 'unknown'});
     }
@@ -451,6 +499,7 @@ class FileReceiver {
         FileTransferReceiveEvent(
           'failed',
           finish.transferId,
+          sourceDeviceId: session.sourceDeviceId,
           reason: 'hash read failed',
         ),
       );
@@ -466,6 +515,7 @@ class FileReceiver {
         FileTransferReceiveEvent(
           'failed',
           finish.transferId,
+          sourceDeviceId: session.sourceDeviceId,
           reason: 'hash mismatch',
         ),
       );
@@ -480,6 +530,7 @@ class FileReceiver {
         FileTransferReceiveEvent(
           'completed',
           finish.transferId,
+          sourceDeviceId: session.sourceDeviceId,
           path: destination.path,
         ),
       );
@@ -493,6 +544,7 @@ class FileReceiver {
         FileTransferReceiveEvent(
           'failed',
           finish.transferId,
+          sourceDeviceId: session.sourceDeviceId,
           reason: 'finalize failed',
         ),
       );
@@ -502,7 +554,10 @@ class FileReceiver {
 
   // MARK: - Cancel
 
-  Future<FileTransferResponse> handleCancel(ClipEnvelope envelope) async {
+  Future<FileTransferResponse> handleCancel(ClipEnvelope envelope) =>
+      _markAuthenticated(envelope, _handleCancel);
+
+  Future<FileTransferResponse> _handleCancel(ClipEnvelope envelope) async {
     if (envelope.v != wireProtocolVersion) return _upgradeRequired();
     final key = await pairedStore.getKey(envelope.sourceDeviceId);
     if (key != null) {
@@ -535,7 +590,13 @@ class FileReceiver {
         _cancelled[cancel.transferId] = now();
         if (session != null) {
           await _destroy(cancel.transferId, session);
-          _emit(FileTransferReceiveEvent('cancelled', cancel.transferId));
+          _emit(
+            FileTransferReceiveEvent(
+              'cancelled',
+              cancel.transferId,
+              sourceDeviceId: session.sourceDeviceId,
+            ),
+          );
         }
       } catch (_) {
         // Best effort: cancel stays idempotent even if cleanup fails.
@@ -544,20 +605,27 @@ class FileReceiver {
     return FileTransferResponse(200, {'status': 'cancelled'});
   }
 
-  /// Stops receiving from this side: every transfer, or only those from
-  /// [fromDeviceId]. The sender's next request is answered 410.
-  Future<void> stopReceiving({String? fromDeviceId}) async {
+  /// Stops receiving from this side: every transfer, only [transferId], or only
+  /// those from [fromDeviceId]. The sender's next request is answered 410.
+  Future<void> stopReceiving({String? transferId, String? fromDeviceId}) async {
     final source = fromDeviceId == null
         ? null
         : canonicalDeviceId(fromDeviceId);
     final stopped = _sessions.entries
+        .where((e) => transferId == null || e.key == transferId)
         .where((e) => source == null || e.value.sourceDeviceId == source)
         .toList();
     _pruneCancelled();
     for (final entry in stopped) {
       _cancelled[entry.key] = now();
       await _destroy(entry.key, entry.value);
-      _emit(FileTransferReceiveEvent('cancelled', entry.key));
+      _emit(
+        FileTransferReceiveEvent(
+          'cancelled',
+          entry.key,
+          sourceDeviceId: entry.value.sourceDeviceId,
+        ),
+      );
     }
   }
 
@@ -577,7 +645,12 @@ class FileReceiver {
     for (final entry in stale) {
       await _destroy(entry.key, entry.value);
       _emit(
-        FileTransferReceiveEvent('failed', entry.key, reason: 'idle timeout'),
+        FileTransferReceiveEvent(
+          'failed',
+          entry.key,
+          sourceDeviceId: entry.value.sourceDeviceId,
+          reason: 'idle timeout',
+        ),
       );
     }
     _pruneCancelled();

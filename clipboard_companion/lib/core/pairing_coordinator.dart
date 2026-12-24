@@ -156,6 +156,12 @@ class PairingCoordinator {
 
   String? get hostCode => _activeHostCode();
 
+  /// When [hostCode] stops working.
+  DateTime? get hostCodeExpiry => _hostCodeExpiry;
+
+  /// Called with every device that was just paired, in either role.
+  void Function(PairedDevice device)? onPaired;
+
   /// The number to compare while this device is the target.
   PairingComparison? get hostComparison => _hostComparison;
 
@@ -418,14 +424,13 @@ class PairingCoordinator {
     if (generation != _generation) return PairConfirmOutcome.rejected;
     _endHosting();
 
-    await pairedStore.addDevice(
-      PairedDevice(
-        id: canonicalInitiatorId,
-        name: pending.name,
-        host: pending.host,
-      ),
-      pairKey,
+    final device = PairedDevice(
+      id: canonicalInitiatorId,
+      name: pending.name,
+      host: pending.host,
     );
+    await pairedStore.addDevice(device, pairKey);
+    onPaired?.call(device);
     return PairConfirmOutcome.paired;
   }
 
@@ -513,14 +518,13 @@ class PairingCoordinator {
       if (!identical(_pendingJoin, join)) throw PairingCancelledException();
       switch (response.statusCode) {
         case 200:
-          await pairedStore.addDevice(
-            PairedDevice(
-              id: join.targetId,
-              name: join.targetName,
-              host: join.peer.host,
-            ),
-            join.pairKey,
+          final device = PairedDevice(
+            id: join.targetId,
+            name: join.targetName,
+            host: join.peer.host,
           );
+          await pairedStore.addDevice(device, join.pairKey);
+          onPaired?.call(device);
         case 409:
           throw PairingAlreadyPairedException();
         case 408:

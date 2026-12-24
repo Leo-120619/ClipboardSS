@@ -51,7 +51,7 @@ void main() {
         pairedStore: store,
       ),
       pairedStore: store,
-      onClipReceived: (_) {},
+      onClipReceived: (_, _) {},
       fileReceiver: receiver,
     );
   }
@@ -178,7 +178,7 @@ void main() {
           pairedStore: store,
         ),
         pairedStore: store,
-        onClipReceived: received.add,
+        onClipReceived: (clip, _) => received.add(clip),
       );
       return (server.buildHandler(), received);
     }
@@ -266,7 +266,7 @@ void main() {
           pairedStore: store,
         ),
         pairedStore: store,
-        onClipReceived: (_) {},
+        onClipReceived: (_, _) {},
         fileReceiver: receiver,
         replayGuard: guard,
       );

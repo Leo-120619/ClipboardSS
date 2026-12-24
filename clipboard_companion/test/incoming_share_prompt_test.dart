@@ -59,6 +59,29 @@ void main() {
     expect(state.pendingShareBatch, isNull);
   });
 
+  test('a share that arrives while another is being sent is kept', () async {
+    final state = AppState();
+    await state.init(await SharedPreferences.getInstance());
+    state.stageIncomingShare(_batchMap('batch-1', 2));
+    final sending = state.sendPendingShareTo('missing-device');
+    state.stageIncomingShare(_batchMap('batch-2', 1));
+
+    expect((await sending)?.total, 2);
+    expect(state.pendingShareBatch?.id, 'batch-2');
+    expect(completedShareIds, ['batch-1']);
+  });
+
+  test('a share replaced before it was handled leaves no files behind', () async {
+    final state = AppState();
+    await state.init(await SharedPreferences.getInstance());
+    state.stageIncomingShare(_batchMap('batch-1', 1));
+    state.stageIncomingShare(_batchMap('batch-2', 1));
+    await pumpEventQueue();
+
+    expect(state.pendingShareBatch?.id, 'batch-2');
+    expect(completedShareIds, ['batch-1']);
+  });
+
   test('reachability for a share is judged after the resume re-probe', () async {
     // Liveness is cleared while backgrounded and restored by the resume probe.
     var online = false;

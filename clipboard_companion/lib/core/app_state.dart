@@ -18,13 +18,14 @@ import 'clip_server.dart';
 import 'clip_sender.dart';
 import 'file_receiver.dart';
 import 'file_sender.dart';
-import 'file_transfer_ui.dart';
 import 'incoming_share.dart';
 import 'android_downloads.dart';
 import 'subnet_sweeper.dart';
+import 'device_activity.dart';
 import 'device_link.dart';
 import 'liveness_ping.dart';
 import 'received_file_notifications.dart';
+import 'safe_name.dart';
 
 class AsyncOperationQueue {
   Future<void> _tail = Future<void>.value();
@@ -63,18 +64,13 @@ class ResumeGate {
   }
 }
 
-bool isDeviceConnectionActive({required bool enabled, required bool online}) =>
-    enabled && online;
-
 Peer? resolveVerifiedPeer({
   required PairedDevice device,
   required bool online,
   required List<Peer> mdnsPeers,
   Set<String> outdatedDeviceIds = const {},
 }) {
-  if (!isDeviceConnectionActive(enabled: device.connected, online: online)) {
-    return null;
-  }
+  if (!device.connected || !online) return null;
   // Never the mDNS-claimed address: only a pong moves the stored host.
   final host = device.host;
   if (host == null || host.isEmpty) return null;
@@ -328,7 +324,14 @@ class ShareSendResult {
   final int sent;
   final int failed;
 
-  const ShareSendResult({required this.sent, required this.failed});
+  /// Why the last failed file was not sent.
+  final String? reason;
+
+  const ShareSendResult({
+    required this.sent,
+    required this.failed,
+    this.reason,
+  });
 
   int get total => sent + failed;
   bool get hasFailures => failed > 0;
@@ -345,10 +348,17 @@ class AppState extends ChangeNotifier {
   late final ReceivedFileNotifications _receivedFileNotifications;
   final Set<String> _notifiedReceiveIds = <String>{};
 
+  /// The port to listen on; tests run two apps side by side with 0.
+  final int _serverPort;
+  final DateTime Function() _now;
+
   AppState({
     AndroidDownloads? androidDownloads,
     ReceivedFileNotifications? receivedFileNotifications,
-  }) : _androidDownloads = androidDownloads ?? AndroidDownloads() {
+    @visibleForTesting this._serverPort = ClipServer.defaultPort,
+    @visibleForTesting DateTime Function()? now,
+  }) : _androidDownloads = androidDownloads ?? AndroidDownloads(),
+       _now = now ?? DateTime.now {
     _receivedFileNotifications =
         receivedFileNotifications ??
         LocalReceivedFileNotifications(openMobileDownloads: openDownloads);
@@ -376,10 +386,6 @@ class AppState extends ChangeNotifier {
   final ResumeGate _resumeGate = ResumeGate();
   Future<void>? _startupLivenessProbe;
 
-  /// Live reachability per paired device id. In-memory only: it is rebuilt from
-  /// scratch on every refresh, so unpaired devices drop out on their own.
-  final Map<String, bool> deviceOnline = {};
-
   /// Paired devices that answered a ping with 426 (or, found only by the reconnect
   /// sweep, advertised an older `v` on `/v1/id`). A valid pong clears the flag.
   final Set<String> outdatedDeviceIds = {};
@@ -388,11 +394,21 @@ class AppState extends ChangeNotifier {
   /// ours. Shown as "Clock out of sync"; never makes a device online or moves its host.
   final Set<String> clockSkewDeviceIds = {};
 
-  /// Inbound contacts and clip activity per paired device, for the Devices page.
-  final DeviceLinkTracker linkTracker = DeviceLinkTracker();
+  /// Which paired devices answer us and which reach us, and since when.
+  final DeviceLinkTracker links = DeviceLinkTracker();
 
-  /// Devices heard from lately, as last published (see [_refreshHearingFrom]).
-  Set<String> _hearingFrom = const {};
+  /// What was sent and received lately, saved across restarts.
+  final DeviceActivityLog activity = DeviceActivityLog();
+
+  /// Devices the user is waiting on after "Check connection" or "Resume".
+  final Set<String> _checkingIds = {};
+
+  /// Each device's status as last published, to notice when one changes.
+  Map<String, DeviceStatus> _statuses = const {};
+
+  /// Bumped when checks stop, so that a check still under way is ignored.
+  int _livenessEpoch = 0;
+  bool _livenessInFlight = false;
 
   /// Devices being pinged back right now because they contacted us while offline.
   final Set<String> _inboundProbes = {};
@@ -403,13 +419,11 @@ class AppState extends ChangeNotifier {
   final Map<String, TransferCancelToken> _sendTokens = {};
   final Set<String> _consumedShareBatchIds = {};
   IncomingShareBatch? pendingShareBatch;
-  bool isSendingBatch = false;
-
-  /// In-flight and finished transfers (both directions), newest first.
-  final List<FileTransferUiState> transfers = [];
 
   static const _livenessInterval = Duration(seconds: 5);
   static const _clipsKey = 'saved_clips';
+  static const _activityKey = 'device_activity';
+  static const _deviceNameKey = 'device_name';
   static const _maxPersistedClipBytes = 4 * 1024 * 1024;
   List<ClipPayload> clips = [];
 
@@ -419,6 +433,9 @@ class AppState extends ChangeNotifier {
 
   String? get hostCode =>
       _coreNetworkingStarted ? pairingCoordinator.hostCode : null;
+
+  DateTime? get hostCodeExpiry =>
+      _coreNetworkingStarted ? pairingCoordinator.hostCodeExpiry : null;
 
   /// The number to compare while this device is the pairing target.
   PairingComparison? get hostComparison =>
@@ -462,12 +479,10 @@ class AppState extends ChangeNotifier {
       id = const Uuid().v4();
       await prefs.setString('device_id', id);
     }
-    String deviceName = Platform.isIOS
-        ? 'iOS Device'
-        : Platform.isWindows
-        ? (Platform.environment['COMPUTERNAME'] ?? Platform.localHostname)
-        : 'Android Device';
-    identity = DeviceIdentity(id: id, name: deviceName);
+    identity = DeviceIdentity(
+      id: id,
+      name: prefs.getString(_deviceNameKey) ?? _defaultDeviceName,
+    );
 
     // 2. Setup stores
     pairedStore = PairedDeviceStore(prefs);
@@ -484,6 +499,7 @@ class AppState extends ChangeNotifier {
       debugPrint('Pair key migration deferred: ${e.runtimeType}');
     }
     _loadClips();
+    _loadActivity();
     if (Platform.isAndroid || Platform.isIOS) {
       _shareChannel.setMethodCallHandler(_handleShareMethod);
       final initial = await _shareChannel.invokeMapMethod<Object?, Object?>(
@@ -509,63 +525,66 @@ class AppState extends ChangeNotifier {
         pendingShareBatch?.id == batch.id) {
       return;
     }
+    final replaced = pendingShareBatch;
     pendingShareBatch = batch;
+    if (replaced != null) unawaited(_completeShare(replaced));
     notifyListeners();
+  }
+
+  /// Marks [batch] as dealt with and lets the platform delete its copied files.
+  Future<void> _completeShare(IncomingShareBatch batch) async {
+    _consumedShareBatchIds.add(batch.id);
+    await _shareChannel.invokeMethod<void>('completeShare', {'id': batch.id});
   }
 
   Future<void> dismissPendingShare() async {
     final batch = pendingShareBatch;
     if (batch == null) return;
     pendingShareBatch = null;
-    _consumedShareBatchIds.add(batch.id);
     notifyListeners();
-    await _shareChannel.invokeMethod<void>('completeShare', {'id': batch.id});
+    await _completeShare(batch);
   }
 
-  /// Sends every attachment of the pending batch, then consumes the batch.
+  /// Sends every attachment of the pending batch.
   ///
-  /// The batch is consumed whether or not the sends worked: failures are already
-  /// reported through [transfers] and [lastError], and leaving a handled batch
-  /// pending makes the share prompt reopen on every rebuild.
+  /// The batch stops being pending at once, whether or not the sends work: a
+  /// share that arrives meanwhile is a new one, failures are listed in
+  /// [activity], and a handled batch left pending would reopen the share prompt.
   Future<ShareSendResult?> sendPendingShareTo(String deviceId) async {
     final batch = pendingShareBatch;
-    if (batch == null || isSendingBatch) return null;
-    isSendingBatch = true;
+    if (batch == null) return null;
+    pendingShareBatch = null;
     notifyListeners();
-    var sent = 0;
-    var failed = 0;
     try {
-      for (final attachment in batch.attachments) {
-        if (!attachment.file.existsSync()) {
-          failed++;
-          continue;
-        }
-        if (await sendFileTo(attachment.file, deviceId)) {
-          sent++;
-        } else {
-          failed++;
-        }
-      }
+      return await sendFilesTo([
+        for (final attachment in batch.attachments) attachment.file,
+      ], deviceId);
     } finally {
-      isSendingBatch = false;
-      await dismissPendingShare();
-      notifyListeners();
+      await _completeShare(batch);
     }
-    return ShareSendResult(sent: sent, failed: failed);
   }
 
-  Future<void> sendFilesTo(List<File> files, String deviceId) async {
-    if (isSendingBatch || files.isEmpty) return;
-    isSendingBatch = true;
-    notifyListeners();
-    try {
+  /// Files go to a device one after another; a second batch waits for the first.
+  final Map<String, AsyncOperationQueue> _sendQueues = {};
+
+  Future<ShareSendResult> sendFilesTo(List<File> files, String deviceId) async {
+    var failed = 0;
+    String? reason;
+    final queue = _sendQueues[canonicalDeviceId(deviceId)] ??=
+        AsyncOperationQueue();
+    await queue.run(() async {
       for (final file in files) {
-        await sendFileTo(file, deviceId);
+        final failure = await sendFileTo(file, deviceId);
+        if (failure == null) continue;
+        failed++;
+        reason = failure;
       }
-    } finally {
-      isSendingBatch = false;
-      notifyListeners();
-    }
+    });
+    return ShareSendResult(
+      sent: files.length - failed,
+      failed: failed,
+      reason: reason,
+    );
   }
 
   Future<void> startSyncServices() =>
@@ -646,14 +665,10 @@ class AppState extends ChangeNotifier {
         identity: identity,
         pairingCoordinator: nextPairingCoordinator,
         pairedStore: pairedStore,
-        onClipReceived: (payload) {
-          clips.insert(0, payload);
-          _saveClips();
-          notifyListeners();
-          onClipReceived?.call(payload);
-        },
+        onClipReceived: _receiveClip,
         fileReceiver: nextFileReceiver,
         replayGuard: _replayGuard,
+        port: _serverPort,
       );
 
       try {
@@ -676,6 +691,7 @@ class AppState extends ChangeNotifier {
       // The pairing card shows the hosted code, the number to compare and the
       // devices to pair with; refresh it when any of them changes.
       pairingCoordinator.onHostingChanged = notifyListeners;
+      pairingCoordinator.onPaired = _onPaired;
       _peersSub = peerBrowser.peersStream.listen((_) => notifyListeners());
       _transferGcTimer = Timer.periodic(
         const Duration(seconds: 30),
@@ -701,6 +717,37 @@ class AppState extends ChangeNotifier {
       debugPrint('mDNS discovery unavailable: $e');
     }
     _discoveryRunning = true;
+  }
+
+  void _receiveClip(ClipPayload payload, String sourceDeviceId) {
+    clips.insert(0, payload);
+    _saveClips();
+    final now = _now();
+    activity.add(
+      _clipActivity(
+        payload,
+        sourceDeviceId,
+        ActivityDirection.received,
+        now,
+        status: ActivityStatus.done,
+      ),
+    );
+    unawaited(_saveActivity());
+    notifyListeners();
+    onClipReceived?.call(payload);
+  }
+
+  /// The device paired last since the app started; "Add device" waits for it.
+  PairedDevice? lastPaired;
+
+  void _onPaired(PairedDevice device) {
+    lastPaired = device;
+    // What was known about it came from an earlier pairing.
+    links.forgetCheck(device.id);
+    outdatedDeviceIds.remove(device.id);
+    clockSkewDeviceIds.remove(device.id);
+    notifyListeners();
+    unawaited(checkDevice(device.id));
   }
 
   String startHosting() {
@@ -757,7 +804,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       await pairingCoordinator.confirmPairing();
-      unawaited(refreshDeviceLiveness());
     } on PairingCancelledException {
       // The user cancelled here; nothing to report.
     } catch (e) {
@@ -827,57 +873,119 @@ class AppState extends ChangeNotifier {
     _syncPaused = paused;
     pairedStore.syncPaused = paused;
     notifyListeners();
-    if (paused) {
-      for (final token in _sendTokens.values) {
-        token.cancel();
-      }
-      if (_coreNetworkingStarted) await fileReceiver.stopReceiving();
-    }
+    if (paused) await _endTransfers();
     await _enqueueNetworkTransition(paused ? _stopDiscovery : _startDiscovery);
     notifyListeners();
   }
 
-  Future<void> setDeviceConnected(String id, bool connected) async {
-    if (connected) deviceOnline.remove(canonicalDeviceId(id));
-    await pairedStore.setConnected(id, connected);
-    if (connected) {
-      await reconnectDevice(id);
-      return;
+  static final String _defaultDeviceName = Platform.isIOS
+      ? 'iOS Device'
+      : Platform.isWindows
+      ? (Platform.environment['COMPUTERNAME'] ?? Platform.localHostname)
+      : 'Android Device';
+
+  /// Changes what other devices call this one. Devices that are already paired keep
+  /// the name they saved. An empty [name] restores the default.
+  Future<void> renameThisDevice(String name) async {
+    final chosen = name.trim();
+    if (chosen.isEmpty) {
+      identity.name = _defaultDeviceName;
+      await _prefs.remove(_deviceNameKey);
+    } else {
+      identity.name = SafeName.device(chosen);
+      await _prefs.setString(_deviceNameKey, identity.name);
     }
-    lastError = null;
     notifyListeners();
+    await _enqueueNetworkTransition(() async {
+      if (!_discoveryRunning) return;
+      try {
+        await peerAdvertiser.start(identity, clipServer.port);
+      } catch (e) {
+        debugPrint('mDNS advertisement did not restart: $e');
+      }
+    });
   }
 
-  bool isDeviceConnected(String id) {
+  /// Stops the file transfers under way: all of them, or those with [deviceId].
+  Future<void> _endTransfers({String? deviceId}) async {
+    for (final entry in activity.active) {
+      if (deviceId == null || entry.deviceId == canonicalDeviceId(deviceId)) {
+        _sendTokens[entry.id]?.cancel();
+      }
+    }
+    if (_coreNetworkingStarted) {
+      await fileReceiver.stopReceiving(fromDeviceId: deviceId);
+    }
+  }
+
+  PairedDevice? pairedDevice(String id) {
     final canonical = canonicalDeviceId(id);
-    final device = pairedStore.devices
-        .where((candidate) => candidate.id == canonical)
+    return pairedStore.devices
+        .where((device) => canonicalDeviceId(device.id) == canonical)
         .firstOrNull;
-    return device != null &&
-        isDeviceConnectionActive(
-          enabled: device.connected,
-          online: isDeviceOnline(canonical),
-        );
+  }
+
+  /// Pauses or resumes one device: while paused, nothing is exchanged with it.
+  Future<void> setDevicePaused(String id, bool paused) async {
+    await pairedStore.setConnected(id, !paused);
+    if (paused) {
+      notifyListeners();
+      await _endTransfers(deviceId: id);
+      return;
+    }
+    await checkDevice(id);
+  }
+
+  /// Looks for a device again now, everywhere it might be. Its status says
+  /// "Checking…" meanwhile, and the outcome is its new status.
+  Future<bool> checkDevice(String id) async {
+    final canonical = canonicalDeviceId(id);
+    if (!_checkingIds.add(canonical)) return links.isReachable(canonical);
+    notifyListeners();
+    try {
+      return await reconnectDevice(canonical);
+    } finally {
+      _checkingIds.remove(canonical);
+      notifyListeners();
+    }
+  }
+
+  /// Removes a pairing and everything remembered about the device.
+  Future<void> unpairDevice(String id) async {
+    await _endTransfers(deviceId: id);
+    await pairedStore.removeDevice(id);
+    _forgetUnpaired();
+    notifyListeners();
+    await _saveActivity();
+  }
+
+  void _forgetUnpaired() {
+    final paired = {
+      for (final device in pairedStore.devices) canonicalDeviceId(device.id),
+    };
+    links.retain(paired);
+    activity.retain(paired);
+    outdatedDeviceIds.retainAll(paired);
+    clockSkewDeviceIds.retainAll(paired);
   }
 
   /// Pings the device at its mDNS and stored addresses; failing that, sweeps the
   /// subnet for hosts claiming its id on `/v1/id` and pings those. Only a valid pong
   /// makes it online or moves its stored host.
-  Future<bool> reconnectDevice(String id, {bool reportError = true}) async {
+  Future<bool> reconnectDevice(String id) async {
     if (!_coreNetworkingStarted) return false;
     final canonical = canonicalDeviceId(id);
-    final device = pairedStore.devices
-        .where((candidate) => candidate.id == canonical)
-        .firstOrNull;
+    final device = pairedDevice(canonical);
     if (device == null || !device.connected) return false;
 
     final client = http.Client();
+    final check = links.beginCheck();
     try {
       final ping = _devicePing(client);
       final tried = candidateHosts(
         device,
         peerBrowser.peers,
-        recentHost: linkTracker.recentHosts()[canonical],
+        recentHost: links.recentHosts(_now())[canonical],
       );
       final report = await verifyDevice(device, tried, ping);
       if (!report.verifiedHosts.containsKey(canonical)) {
@@ -901,16 +1009,8 @@ class AppState extends ChangeNotifier {
         }
       }
 
-      final stored = await _applyLiveness(report, [device], rebuildAll: false);
-      if (!report.verifiedHosts.containsKey(canonical)) {
-        if (reportError) lastError = unreachableMessage(canonical);
-        notifyListeners();
-        return false;
-      }
-      // Keep a failed stored-host update visible.
-      if (stored) lastError = null;
-      notifyListeners();
-      return true;
+      await _applyLiveness(report, [device], check: check, definite: true);
+      return report.verifiedHosts.containsKey(canonical);
     } finally {
       client.close();
     }
@@ -931,19 +1031,18 @@ class AppState extends ChangeNotifier {
     );
   };
 
-  /// The only place a paired device becomes online, has its stored host changed, or
-  /// has its outdated flag changed, and only from ping results: `/v1/id` and mDNS
-  /// nominate hosts but never prove identity. With [rebuildAll], [deviceOnline] is
-  /// rebuilt from [devices] (so unpaired devices drop out); otherwise only [devices]
-  /// are updated. Returns false when a stored-host update failed (its error is left
-  /// in [lastError]); storage errors never escape, since the liveness timer calls this.
-  Future<bool> _applyLiveness(
+  /// The only place a paired device becomes reachable, has its stored host changed,
+  /// or has its outdated flag changed, and only from ping results: `/v1/id` and mDNS
+  /// nominate hosts but never prove identity. [check] is the number the check of
+  /// [devices] was given when it started; with [definite], a device that did not
+  /// answer is unreachable at once. Storage errors never escape, since the liveness
+  /// timer calls this: they are left in [lastError].
+  Future<void> _applyLiveness(
     LivenessReport report,
     List<PairedDevice> devices, {
-    required bool rebuildAll,
+    required int check,
+    bool definite = false,
   }) async {
-    var changed = false;
-    var stored = true;
     for (final MapEntry(key: id, value: host) in hostUpdates(
       devices,
       report,
@@ -951,65 +1050,69 @@ class AppState extends ChangeNotifier {
       try {
         await pairedStore.updateHost(id, host);
       } catch (e) {
-        stored = false;
         lastError = 'Could not save the device address: $e';
       }
-      changed = true;
     }
 
-    final outdated = {...outdatedDeviceIds}
-      ..removeAll(report.onlineIds)
-      ..addAll(report.upgradeRequired);
-    if (!setEquals(outdated, outdatedDeviceIds)) {
-      outdatedDeviceIds
-        ..clear()
-        ..addAll(outdated);
-      changed = true;
+    final now = _now();
+    final before = links.reachableIds;
+    for (final device in devices) {
+      final id = canonicalDeviceId(device.id);
+      final answered = report.onlineIds.contains(id);
+      links.noteCheck(
+        id,
+        check: check,
+        answered: answered,
+        now: now,
+        definite: definite,
+      );
+      if (answered) activity.noteSeen(id, now);
+      if (links.isReachable(id)) {
+        outdatedDeviceIds.remove(id);
+        clockSkewDeviceIds.remove(id);
+        continue;
+      }
+      if (report.upgradeRequired.contains(id)) outdatedDeviceIds.add(id);
+      report.clockSkew.contains(id)
+          ? clockSkewDeviceIds.add(id)
+          : clockSkewDeviceIds.remove(id);
     }
-
-    final skewed = {
-      if (!rebuildAll)
-        ...clockSkewDeviceIds.difference({
-          for (final device in devices) canonicalDeviceId(device.id),
-        }),
-      ...report.clockSkew,
-    };
-    if (!setEquals(skewed, clockSkewDeviceIds)) {
-      clockSkewDeviceIds
-        ..clear()
-        ..addAll(skewed);
-      changed = true;
+    // So that "Last seen" survives a restart.
+    if (before.difference(links.reachableIds).isNotEmpty) {
+      unawaited(_saveActivity());
     }
-
-    final next = <String, bool>{
-      if (!rebuildAll) ...deviceOnline,
-      for (final device in devices)
-        canonicalDeviceId(device.id): report.onlineIds.contains(
-          canonicalDeviceId(device.id),
-        ),
-    };
-    if (!mapEquals(deviceOnline, next)) {
-      deviceOnline
-        ..clear()
-        ..addAll(next);
-      changed = true;
-    }
-    if (changed) notifyListeners();
-    return stored;
+    _publishStatuses();
   }
 
-  /// Canonical ids of pong-verified (online) devices.
-  Set<String> get _verifiedOnlineIds => {
-    for (final entry in deviceOnline.entries)
-      if (entry.value) entry.key,
-  };
+  /// Recomputes every device's status and tells listeners when one changed.
+  void _publishStatuses() {
+    links.refresh(_now());
+    final next = {
+      for (final device in pairedStore.devices) device.id: statusOf(device),
+    };
+    if (mapEquals(next, _statuses)) return;
+    _statuses = next;
+    notifyListeners();
+  }
+
+  /// What the Devices page says about [device] right now.
+  DeviceStatus statusOf(PairedDevice device) => deviceStatus(
+    paused: _syncPaused || !device.connected,
+    needsUpdate: isDeviceOutdated(device.id),
+    clockOutOfSync: isDeviceClockSkewed(device.id),
+    reachable: links.isReachable(device.id),
+    heard: links.isHeard(device.id),
+    checking:
+        _checkingIds.contains(canonicalDeviceId(device.id)) ||
+        links.isSettling(device.id, _now()),
+  );
 
   /// Whether [id] advertises an older wire protocol (see [deviceNeedsUpdate]).
   bool isDeviceOutdated(String id) => deviceNeedsUpdate(
     deviceId: id,
     mdnsPeers: _coreNetworkingStarted ? peerBrowser.peers : const [],
     outdatedDeviceIds: outdatedDeviceIds,
-    verifiedOnlineIds: _verifiedOnlineIds,
+    verifiedOnlineIds: links.reachableIds,
   );
 
   /// Whether [id]'s last ping was refused as stale (clocks out of sync).
@@ -1019,70 +1122,54 @@ class AppState extends ChangeNotifier {
   /// Why a device cannot be sent to right now, for reconnect and file-send errors.
   String unreachableMessage(String id) {
     if (isDeviceOutdated(id)) return updateOtherDeviceMessage;
-    if (isDeviceClockSkewed(id)) {
-      final canonical = canonicalDeviceId(id);
-      final device = pairedStore.devices
-          .where((candidate) => candidate.id == canonical)
-          .firstOrNull;
-      return clockOutOfSyncMessage([device?.name ?? canonical]);
-    }
-    return 'That device is not reachable right now.';
+    final name = pairedDevice(id)?.name ?? 'That device';
+    if (isDeviceClockSkewed(id)) return clockOutOfSyncMessage([name]);
+    return 'Could not reach $name. Open ClipboardSS on it, on the same Wi-Fi.';
   }
 
-  /// Whether [id] answered on the network as of the last liveness refresh.
-  bool isDeviceOnline(String id) =>
-      deviceOnline[canonicalDeviceId(id)] ?? false;
-
-  /// Rebuilds [deviceOnline] from authenticated pings. Devices are pinged
-  /// concurrently on a shared client, trying the current mDNS address before the
-  /// stored one.
+  /// Checks every paired device with authenticated pings, concurrently on a shared
+  /// client. A check that is still running when the next is due is left to finish.
   Future<void> refreshDeviceLiveness() async {
-    if (!_coreNetworkingStarted) return;
-
+    if (!_coreNetworkingStarted || _livenessTimer == null) return;
+    if (_livenessInFlight) return;
+    _livenessInFlight = true;
+    final epoch = _livenessEpoch;
+    final check = links.beginCheck();
     final client = _livenessClient ??= http.Client();
     final devices = pairedStore.devices;
-    final report = await computeDeviceLiveness(
-      devices: devices,
-      mdnsPeers: peerBrowser.peers,
-      ping: _devicePing(client),
-      recentHosts: linkTracker.recentHosts(),
-    );
-    await _applyLiveness(report, devices, rebuildAll: true);
-    linkTracker.retain({
-      for (final device in pairedStore.devices) canonicalDeviceId(device.id),
-    });
-    if (_refreshHearingFrom()) notifyListeners();
+    try {
+      final report = await computeDeviceLiveness(
+        devices: devices,
+        mdnsPeers: peerBrowser.peers,
+        ping: _devicePing(client),
+        recentHosts: links.recentHosts(_now()),
+      );
+      if (epoch != _livenessEpoch) return;
+      await _applyLiveness(report, devices, check: check);
+    } finally {
+      if (epoch == _livenessEpoch) _livenessInFlight = false;
+    }
   }
 
-  /// Republishes which devices reached us lately; true when that changed.
-  bool _refreshHearingFrom() {
-    final hearing = linkTracker.hearingFrom();
-    if (setEquals(hearing, _hearingFrom)) return false;
-    _hearingFrom = hearing;
-    return true;
-  }
-
-  /// A paired device just proved itself to us (a ping we answered or a clip we
-  /// accepted) from [remoteHost]. If we cannot reach it right now, ping it back at
+  /// A paired device just proved itself to us (a ping we answered, or a clip or file
+  /// we accepted) from [remoteHost]. If we cannot reach it right now, ping it back at
   /// that address at once: its address may have changed since the one we stored.
-  void _noteAuthenticatedContact(
-    String deviceId,
-    String remoteHost, {
-    required bool isClip,
-  }) {
+  void _noteAuthenticatedContact(String deviceId, String remoteHost) {
     final canonical = canonicalDeviceId(deviceId);
-    final device = pairedStore.devices
-        .where((candidate) => canonicalDeviceId(candidate.id) == canonical)
-        .firstOrNull;
+    final device = pairedDevice(canonical);
     if (device == null) return;
-    linkTracker.noteContact(canonical, remoteHost, isClip: isClip);
-    if (_refreshHearingFrom() || isClip) notifyListeners();
+    final now = _now();
+    links.noteContact(canonical, remoteHost, now);
+    activity.noteSeen(canonical, now);
+    _publishStatuses();
 
-    if (isDeviceOnline(canonical) ||
+    if (links.isReachable(canonical) ||
         _livenessTimer == null ||
         !_inboundProbes.add(canonical)) {
       return;
     }
+    final epoch = _livenessEpoch;
+    final check = links.beginCheck();
     unawaited(() async {
       try {
         final client = _livenessClient ??= http.Client();
@@ -1091,13 +1178,14 @@ class AppState extends ChangeNotifier {
           candidateHosts(
             device,
             peerBrowser.peers,
-            recentHost: linkTracker.recentHosts()[canonical],
+            recentHost: links.recentHosts(now)[canonical],
           ),
           _devicePing(client),
         );
         // Only a pong changes anything; a miss leaves the regular pass in charge.
-        if (report.verifiedHosts.containsKey(canonical)) {
-          await _applyLiveness(report, [device], rebuildAll: false);
+        if (epoch == _livenessEpoch &&
+            report.verifiedHosts.containsKey(canonical)) {
+          await _applyLiveness(report, [device], check: check);
         }
       } catch (_) {
         // No evidence; the next liveness pass decides.
@@ -1106,14 +1194,6 @@ class AppState extends ChangeNotifier {
       }
     }());
   }
-
-  /// Both directions of the link to a paired device, for the Devices page.
-  DeviceLinkState linkState(String id) => deviceLinkState(
-    outbound: isDeviceOnline(id),
-    inbound: _hearingFrom.contains(canonicalDeviceId(id)),
-  );
-
-  DeviceClipActivity? clipActivity(String id) => linkTracker.activityFor(id);
 
   void _startLivenessTimer() {
     _livenessTimer?.cancel();
@@ -1131,8 +1211,11 @@ class AppState extends ChangeNotifier {
     _livenessTimer = null;
     _livenessClient?.close();
     _livenessClient = null;
-    if (deviceOnline.isEmpty) return;
-    deviceOnline.clear();
+    _livenessEpoch++;
+    _livenessInFlight = false;
+    links.reset();
+    _statuses = const {};
+    unawaited(_saveActivity());
     notifyListeners();
   }
 
@@ -1163,37 +1246,88 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<ClipSendSummary> sendClip(ClipPayload clip) async {
+  /// Sends [clip] to every device that is not paused. With [automatic] (a copy
+  /// picked up by the clipboard monitor), a device that is simply off is not listed
+  /// as a failure for every copy.
+  Future<ClipSendSummary> sendClip(
+    ClipPayload clip, {
+    bool automatic = false,
+  }) async {
     recordOutgoingClip(clip);
     if (_syncPaused) return const ClipSendSummary.paused();
 
-    // Broadcast
+    final startedAt = _now();
     final targets = composeSendTargets(
       peerBrowser.peers,
       pairedStore.devices,
       outdatedDeviceIds: outdatedDeviceIds,
-      verifiedOnlineIds: _verifiedOnlineIds,
+      verifiedOnlineIds: links.reachableIds,
     );
     final summary = await clipSender.broadcast(clip, targets);
-    if (summary.outcomes.isNotEmpty) {
-      linkTracker.recordOutcomes(summary.outcomes);
+    final finishedAt = _now();
+    var logged = false;
+    summary.outcomes.forEach((deviceId, outcome) {
+      final expectedMiss =
+          automatic &&
+          outcome == ClipDeliveryOutcome.unreachable &&
+          !links.isReachable(deviceId) &&
+          !links.isHeard(deviceId);
+      if (expectedMiss) return;
+      activity.add(
+        _clipActivity(
+          clip,
+          deviceId,
+          ActivityDirection.sent,
+          startedAt,
+          finishedAt: finishedAt,
+          status: outcome == ClipDeliveryOutcome.delivered
+              ? ActivityStatus.done
+              : ActivityStatus.failed,
+          detail: outcome.failureMessage,
+        ),
+      );
+      logged = true;
+    });
+    if (logged) {
+      unawaited(_saveActivity());
       notifyListeners();
     }
     return summary;
   }
 
+  DeviceActivity _clipActivity(
+    ClipPayload clip,
+    String deviceId,
+    ActivityDirection direction,
+    DateTime startedAt, {
+    required ActivityStatus status,
+    DateTime? finishedAt,
+    String? detail,
+  }) => DeviceActivity(
+    id: const Uuid().v4(),
+    deviceId: deviceId,
+    deviceName: pairedDevice(deviceId)?.name ?? '',
+    direction: direction,
+    kind: clip.type == ClipType.image ? ActivityKind.image : ActivityKind.text,
+    byteCount: clip.type == ClipType.image
+        ? (clip.imageBase64?.length ?? 0) * 3 ~/ 4
+        : null,
+    startedAt: startedAt,
+    finishedAt: finishedAt ?? startedAt,
+    status: status,
+    progress: 1,
+    detail: detail,
+  );
+
   // MARK: - File transfer
 
   /// Resolves the reachable [Peer] for a paired device at its ping-verified stored host.
   Peer? resolvePeer(String deviceId) {
-    final canonical = canonicalDeviceId(deviceId);
-    final device = pairedStore.devices
-        .where((candidate) => candidate.id == canonical)
-        .firstOrNull;
+    final device = pairedDevice(deviceId);
     if (device == null) return null;
     return resolveVerifiedPeer(
       device: device,
-      online: isDeviceOnline(canonical),
+      online: links.isReachable(device.id),
       mdnsPeers: peerBrowser.peers,
       outdatedDeviceIds: outdatedDeviceIds,
     );
@@ -1202,71 +1336,102 @@ class AppState extends ChangeNotifier {
   List<PairedDevice> get reachablePairedDevices =>
       pairedStore.devices.where((d) => resolvePeer(d.id) != null).toList();
 
-  Future<bool> sendFileTo(File file, String deviceId) async {
-    if (_syncPaused) {
-      lastError = syncPausedMessage;
-      notifyListeners();
-      return false;
-    }
-    final connected = await reconnectDevice(deviceId, reportError: false);
-    // Checked after the reconnect probe, which records the advertised version.
-    if (isDeviceOutdated(deviceId)) {
-      lastError = updateOtherDeviceMessage;
-      notifyListeners();
-      return false;
-    }
-    final peer = connected ? resolvePeer(deviceId) : null;
-    if (peer == null) {
-      lastError = unreachableMessage(deviceId);
-      notifyListeners();
-      return false;
-    }
+  /// Sends one file and follows it in [activity]. Returns null when it went
+  /// through, or why it did not.
+  Future<String?> sendFileTo(File file, String deviceId) async {
+    final device = pairedDevice(deviceId);
+    if (device == null) return 'That device is no longer paired.';
 
-    final uiId = const Uuid().v4();
+    final id = const Uuid().v4();
     final token = TransferCancelToken();
-    _sendTokens[uiId] = token;
-    transfers.insert(
-      0,
-      FileTransferUiState(
-        id: uiId,
-        key: uiId,
-        fileName: _basename(file.path),
-        direction: TransferDirection.sending,
+    _sendTokens[id] = token;
+    // Listed before the device is checked and the file hashed: both take a while.
+    activity.add(
+      DeviceActivity(
+        id: id,
+        deviceId: device.id,
+        deviceName: device.name,
+        direction: ActivityDirection.sent,
+        kind: ActivityKind.file,
+        fileName: SafeName.file(_basename(file.path)),
+        byteCount: await _fileSize(file),
+        startedAt: _now(),
       ),
     );
     _syncWakelock();
     notifyListeners();
 
     try {
+      if (_syncPaused) throw FileSendException(syncPausedMessage);
+      if (!device.connected) {
+        throw FileSendException('${device.name} is paused. Resume it to send.');
+      }
+      final connected = await reconnectDevice(device.id);
+      // Checked after the reconnect probe, which records the advertised version.
+      final peer = connected && !isDeviceOutdated(device.id)
+          ? resolvePeer(device.id)
+          : null;
+      if (peer == null) {
+        throw FileSendException(unreachableMessage(device.id));
+      }
       final outcome = await fileSender.sendFile(
         file: file,
         peer: peer,
         mimeType: _mimeType(file.path),
-        onProgress: (p) => _updateSendProgress(uiId, p),
+        onProgress: (progress) {
+          if (activity.update(id, (e) => e.copyWith(progress: progress))) {
+            notifyListeners();
+          }
+        },
         isCancelled: () => token.cancelled,
       );
-      _completeSend(
-        uiId,
+      _finishTransfer(
+        id,
         outcome == FileSendOutcome.delivered
-            ? TransferStatus.completed
-            : TransferStatus.unconfirmed,
+            ? ActivityStatus.done
+            : ActivityStatus.unconfirmed,
+        detail: outcome == FileSendOutcome.delivered
+            ? null
+            : unconfirmedSendMessage,
       );
-      return true;
-    } on FileSendCancelledException {
-      _completeSend(uiId, TransferStatus.cancelled);
-      return false;
+      return null;
+    } on FileSendCancelledException catch (e) {
+      final by = e.byReceiver ? 'Cancelled on ${device.name}.' : null;
+      _finishTransfer(id, ActivityStatus.cancelled, detail: by);
+      return by ?? 'The transfer was cancelled.';
     } catch (e) {
-      _completeSend(uiId, TransferStatus.failed, reason: e.toString());
-      return false;
+      final reason = fileSendFailureMessage(e, device.name);
+      _finishTransfer(id, ActivityStatus.failed, detail: reason);
+      return reason;
+    } finally {
+      _sendTokens.remove(id);
     }
   }
 
-  void cancelTransfer(String uiId) {
-    _sendTokens[uiId]?.cancel();
+  static Future<int?> _fileSize(File file) async {
+    try {
+      return await file.length();
+    } on FileSystemException {
+      return null;
+    }
   }
 
-  void clearFinishedTransfers() {
-    transfers.removeWhere((t) => !t.isActive);
+  /// Stops a transfer in either direction.
+  Future<void> cancelTransfer(String id) async {
+    _sendTokens[id]?.cancel();
+    if (_coreNetworkingStarted) {
+      await fileReceiver.stopReceiving(transferId: id);
+    }
+  }
+
+  void clearActivity() {
+    activity.clearFinished();
+    unawaited(_saveActivity());
+    notifyListeners();
+  }
+
+  void dismissError() {
+    lastError = null;
     notifyListeners();
   }
 
@@ -1274,107 +1439,108 @@ class AppState extends ChangeNotifier {
   /// transfers can die if the device sleeps). Best-effort.
   void _syncWakelock() {
     if (!(Platform.isIOS || Platform.isAndroid)) return;
-    final anyActive = transfers.any((t) => t.isActive);
-    WakelockPlus.toggle(enable: anyActive).catchError((_) {});
+    WakelockPlus.toggle(enable: activity.active.isNotEmpty).catchError((_) {});
   }
 
-  void _updateSendProgress(String uiId, double progress) {
-    final t = transfers.firstWhere((t) => t.id == uiId, orElse: () => _missing);
-    if (identical(t, _missing) || !t.isActive) return;
-    t.progress = progress;
-    notifyListeners();
-  }
-
-  void _completeSend(String uiId, TransferStatus status, {String? reason}) {
-    _sendTokens.remove(uiId);
-    final t = transfers.firstWhere((t) => t.id == uiId, orElse: () => _missing);
-    if (identical(t, _missing)) return;
-    if (status == TransferStatus.completed) t.progress = 1.0;
-    t.status = status;
-    t.reason = reason;
+  void _finishTransfer(
+    String id,
+    ActivityStatus status, {
+    String? detail,
+    String? savedPath,
+  }) {
+    activity.update(
+      id,
+      (entry) => entry.copyWith(
+        status: status,
+        finishedAt: _now(),
+        progress: status == ActivityStatus.done ? 1 : null,
+        detail: detail,
+        savedPath: savedPath,
+      ),
+    );
     _syncWakelock();
+    unawaited(_saveActivity());
     notifyListeners();
   }
 
   @visibleForTesting
   void handleReceiveEvent(FileTransferReceiveEvent event) {
-    FileTransferUiState? existing;
-    for (final t in transfers) {
-      if (t.key == event.transferId &&
-          t.direction == TransferDirection.receiving) {
-        existing = t;
-        break;
-      }
-    }
-
+    final id = event.transferId;
     switch (event.type) {
       case 'started':
-        if (existing == null) {
-          transfers.insert(
-            0,
-            FileTransferUiState(
-              id: const Uuid().v4(),
-              key: event.transferId,
-              fileName: event.fileName ?? 'file',
-              direction: TransferDirection.receiving,
-            ),
-          );
-        }
-        break;
+        final device = pairedDevice(event.sourceDeviceId);
+        activity.add(
+          DeviceActivity(
+            id: id,
+            deviceId: event.sourceDeviceId,
+            deviceName: device?.name ?? '',
+            direction: ActivityDirection.received,
+            kind: ActivityKind.file,
+            fileName: event.fileName ?? 'file',
+            byteCount: event.fileSize,
+            startedAt: _now(),
+          ),
+        );
+        _syncWakelock();
+        notifyListeners();
       case 'progress':
-        if (existing != null && event.total > 0) {
-          existing.progress = event.received / event.total;
+        if (event.total > 0 &&
+            activity.update(
+              id,
+              (e) => e.copyWith(progress: event.received / event.total),
+            )) {
+          notifyListeners();
         }
-        break;
       case 'completed':
-        if (existing != null) {
-          existing.progress = 1.0;
-          existing.path = event.path;
-          if (event.path == null || !Platform.isAndroid) {
-            existing.status = TransferStatus.completed;
-            _notifyReceivedFile(
-              event.transferId,
-              existing.fileName,
-              event.path,
-            );
-          } else {
-            unawaited(_publishCompletedAndroidTransfer(existing, event.path!));
-          }
+        final entry = activity[id];
+        if (entry == null || !entry.isActive) return;
+        final path = event.path;
+        if (path != null && Platform.isAndroid) {
+          unawaited(_publishCompletedAndroidTransfer(entry, path));
+          return;
         }
-        break;
+        _finishTransfer(id, ActivityStatus.done, savedPath: path);
+        _notifyReceivedFile(entry, path);
       case 'failed':
-        existing?.status = TransferStatus.failed;
-        existing?.reason = event.reason;
-        break;
+        _finishTransfer(
+          id,
+          ActivityStatus.failed,
+          detail: receiveFailureMessage(event.reason),
+        );
       case 'cancelled':
-        existing?.status = TransferStatus.cancelled;
-        break;
+        _finishTransfer(id, ActivityStatus.cancelled);
     }
-    _syncWakelock();
-    notifyListeners();
   }
 
+  static String receiveFailureMessage(String? reason) => switch (reason) {
+    'idle timeout' => 'The other device stopped sending.',
+    'hash mismatch' => 'The file arrived damaged. Send it again.',
+    _ => 'The file could not be saved.',
+  };
+
   Future<void> _publishCompletedAndroidTransfer(
-    FileTransferUiState transfer,
+    DeviceActivity entry,
     String path,
   ) async {
+    final fileName = entry.fileName!;
     try {
       await _androidDownloads.publish(
         sourcePath: path,
-        fileName: transfer.fileName,
-        mimeType: _mimeType(transfer.fileName),
+        fileName: fileName,
+        mimeType: _mimeType(fileName),
       );
-      transfer.status = TransferStatus.completed;
-      _notifyReceivedFile(transfer.key, transfer.fileName, null);
+      _finishTransfer(entry.id, ActivityStatus.done);
+      _notifyReceivedFile(entry, null);
     } catch (_) {
-      transfer.status = TransferStatus.failed;
-      transfer.reason = 'Could not save this file to Downloads.';
+      _finishTransfer(
+        entry.id,
+        ActivityStatus.failed,
+        detail: 'Could not save this file to Downloads.',
+      );
     } finally {
       try {
         await File(path).delete();
       } catch (_) {}
-      transfer.path = null;
-      notifyListeners();
     }
   }
 
@@ -1387,12 +1553,13 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void _notifyReceivedFile(String transferId, String fileName, String? path) {
-    if (!_notifiedReceiveIds.add(transferId)) return;
+  void _notifyReceivedFile(DeviceActivity entry, String? path) {
+    if (!_notifiedReceiveIds.add(entry.id)) return;
     unawaited(
       _receivedFileNotifications.showReceivedFile(
-        transferId: transferId,
-        fileName: fileName,
+        transferId: entry.id,
+        fileName: entry.fileName!,
+        deviceName: entry.deviceName,
         savedPath: path,
       ),
     );
@@ -1413,13 +1580,6 @@ class AppState extends ChangeNotifier {
     await dir.create(recursive: true);
     return dir;
   }
-
-  static final FileTransferUiState _missing = FileTransferUiState(
-    id: '__missing__',
-    key: '__missing__',
-    fileName: '',
-    direction: TransferDirection.sending,
-  );
 
   String _basename(String path) => path.split('/').last.split('\\').last;
 
@@ -1480,6 +1640,27 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  void _loadActivity() {
+    Object? saved;
+    try {
+      saved = jsonDecode(_prefs.getString(_activityKey) ?? 'null');
+    } on FormatException {
+      saved = null;
+    }
+    activity.restore(saved, _now());
+    activity.retain({
+      for (final device in pairedStore.devices) canonicalDeviceId(device.id),
+    });
+  }
+
+  Future<void> _saveActivity() async {
+    try {
+      await _prefs.setString(_activityKey, jsonEncode(activity.toJson()));
+    } catch (e) {
+      debugPrint('Could not save recent activity: ${e.runtimeType}');
+    }
+  }
+
   Future<void> _saveClips() async {
     final now = DateTime.now();
     clips.removeWhere((clip) => now.difference(clip.createdAt).inDays >= 7);
@@ -1499,17 +1680,25 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _transferGcTimer?.cancel();
     _livenessTimer?.cancel();
     _livenessClient?.close();
     unawaited(_transferSub?.cancel());
     unawaited(_peersSub?.cancel());
     if (_coreNetworkingStarted) {
-      unawaited(peerBrowser.stop());
-      unawaited(peerAdvertiser.stop());
+      unawaited(_stopDiscovery());
       unawaited(clipServer.stop());
       unawaited(fileReceiver.dispose());
     }
     super.dispose();
+  }
+
+  bool _disposed = false;
+
+  /// Checks and sends still under way when this is disposed end quietly.
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
   }
 }

@@ -40,7 +40,7 @@ void main() {
         pairedStore: receiverStore,
       ),
       pairedStore: receiverStore,
-      onClipReceived: received.add,
+      onClipReceived: (clip, _) => received.add(clip),
     ).buildHandler();
 
     final senderStore = await makePairedStore(macId, key);
@@ -100,26 +100,23 @@ void main() {
     expect(base64Decode(received.single.imageBase64!), png);
   });
 
-  test(
-    'a clip that first came from the Mac can be sent back to it',
-    () async {
-      final (sender, received) = await wire();
-      final clip = ClipPayload(
-        id: 'from-mac',
-        type: ClipType.text,
-        createdAt: DateTime.now().subtract(const Duration(days: 2)),
-        text: 'older clip',
-        contentHash: ContentHasher.textHash('older clip'),
-        sourceDeviceName: 'Mac',
-      );
+  test('a clip that first came from the Mac can be sent back to it', () async {
+    final (sender, received) = await wire();
+    final clip = ClipPayload(
+      id: 'from-mac',
+      type: ClipType.text,
+      createdAt: DateTime.now().subtract(const Duration(days: 2)),
+      text: 'older clip',
+      contentHash: ContentHasher.textHash('older clip'),
+      sourceDeviceName: 'Mac',
+    );
 
-      await sender.broadcast(clip, [mac]);
-      final again = await sender.broadcast(clip, [mac]);
+    await sender.broadcast(clip, [mac]);
+    final again = await sender.broadcast(clip, [mac]);
 
-      expect(again.outcomes, {macId: ClipDeliveryOutcome.delivered});
-      expect(received.length, 2);
-    },
-  );
+    expect(again.outcomes, {macId: ClipDeliveryOutcome.delivered});
+    expect(received.length, 2);
+  });
 
   test('a paused receiver is reported as refused, not unreachable', () async {
     final (sender, received) = await wire(paused: true);

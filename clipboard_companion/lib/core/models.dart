@@ -140,16 +140,20 @@ const updateOtherDeviceMessage =
 String clockOutOfSyncMessage(List<String> deviceNames) =>
     'Clock out of sync with ${deviceNames.join(', ')}.';
 
-/// True when an HTTP answer is `400 {"status":"stale"}` (the peer's clock disagrees).
-bool isStaleResponse(int statusCode, String body) {
-  if (statusCode != 400) return false;
+/// The `status` in a JSON answer from a peer; null when there is none.
+String? responseStatus(String body) {
   try {
     final decoded = jsonDecode(body);
-    return decoded is Map && decoded['status'] == 'stale';
+    final status = decoded is Map ? decoded['status'] : null;
+    return status is String ? status : null;
   } on FormatException {
-    return false;
+    return null;
   }
 }
+
+/// True when an HTTP answer is `400 {"status":"stale"}` (the peer's clock disagrees).
+bool isStaleResponse(int statusCode, String body) =>
+    statusCode == 400 && responseStatus(body) == 'stale';
 
 class PairedDevice {
   final String id;
@@ -186,7 +190,9 @@ class PairedDevice {
 
 class DeviceIdentity {
   final String id;
-  final String name;
+
+  /// What other devices call this one; the user can change it.
+  String name;
 
   DeviceIdentity({required String id, required this.name})
     : id = canonicalDeviceId(id);

@@ -15,6 +15,7 @@ class _RecordingNotifications implements ReceivedFileNotifications {
   Future<void> showReceivedFile({
     required String transferId,
     required String fileName,
+    required String deviceName,
     String? savedPath,
   }) async {
     transferIds.add(transferId);
@@ -36,6 +37,7 @@ void main() {
         FileTransferReceiveEvent(
           'started',
           'transfer-1',
+          sourceDeviceId: 'mac',
           fileName: 'résumé final.pdf',
         ),
       );
@@ -43,6 +45,7 @@ void main() {
         FileTransferReceiveEvent(
           'completed',
           'transfer-1',
+          sourceDeviceId: 'mac',
           path: '/tmp/résumé final (2).pdf',
         ),
       );
@@ -50,6 +53,7 @@ void main() {
         FileTransferReceiveEvent(
           'completed',
           'transfer-1',
+          sourceDeviceId: 'mac',
           path: '/tmp/résumé final (2).pdf',
         ),
       );
@@ -69,21 +73,30 @@ void main() {
       await state.init(await SharedPreferences.getInstance());
 
       state.handleReceiveEvent(
-        FileTransferReceiveEvent('started', 'transfer-2'),
+        FileTransferReceiveEvent(
+          'started',
+          'transfer-2',
+          sourceDeviceId: 'mac',
+        ),
       );
       state.handleReceiveEvent(
         FileTransferReceiveEvent(
           'progress',
           'transfer-2',
+          sourceDeviceId: 'mac',
           received: 1,
           total: 2,
         ),
       );
       state.handleReceiveEvent(
-        FileTransferReceiveEvent('failed', 'transfer-2'),
+        FileTransferReceiveEvent('failed', 'transfer-2', sourceDeviceId: 'mac'),
       );
       state.handleReceiveEvent(
-        FileTransferReceiveEvent('cancelled', 'transfer-2'),
+        FileTransferReceiveEvent(
+          'cancelled',
+          'transfer-2',
+          sourceDeviceId: 'mac',
+        ),
       );
       await Future<void>.delayed(Duration.zero);
 

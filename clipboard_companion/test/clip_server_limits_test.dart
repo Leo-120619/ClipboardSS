@@ -45,7 +45,7 @@ void main() {
         pairedStore: store,
       ),
       pairedStore: store,
-      onClipReceived: (_) {},
+      onClipReceived: (_, _) {},
       fileReceiver: withReceiver
           ? FileReceiver(
               pairedStore: store,

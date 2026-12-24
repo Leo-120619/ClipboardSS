@@ -56,7 +56,7 @@ void main() {
   }) {
     return ClipboardSyncService(
       clipboard: clipboard,
-      deviceName: 'Test PC',
+      deviceName: () => 'Test PC',
       broadcast: (clip) async {
         broadcasts.add(clip);
         clips.insert(0, clip);
@@ -118,8 +118,7 @@ void main() {
     expect(broadcasts, isEmpty);
   });
 
-  test('content matching the newest stored clip is not re-broadcast',
-      () async {
+  test('content matching the newest stored clip is not re-broadcast', () async {
     final service = makeService();
     clipboard.content = const WindowsClipboardContent.text('dup');
 
@@ -145,26 +144,28 @@ void main() {
     expect(broadcasts.single.contentHash, ContentHasher.imageHash(png));
   });
 
-  test('incoming image clips are written to the clipboard and suppressed',
-      () async {
-    final service = makeService();
-    final png = img.encodePng(img.Image(width: 2, height: 2));
-    final incoming = ClipPayload(
-      id: 'in-2',
-      type: ClipType.image,
-      createdAt: DateTime.now(),
-      imageBase64: base64Encode(png),
-      imageExtension: 'png',
-      contentHash: ContentHasher.imageHash(png),
-      sourceDeviceName: 'Mac',
-    );
+  test(
+    'incoming image clips are written to the clipboard and suppressed',
+    () async {
+      final service = makeService();
+      final png = img.encodePng(img.Image(width: 2, height: 2));
+      final incoming = ClipPayload(
+        id: 'in-2',
+        type: ClipType.image,
+        createdAt: DateTime.now(),
+        imageBase64: base64Encode(png),
+        imageExtension: 'png',
+        contentHash: ContentHasher.imageHash(png),
+        sourceDeviceName: 'Mac',
+      );
 
-    await service.writeIncoming(incoming);
-    expect(clipboard.writtenImages, hasLength(1));
+      await service.writeIncoming(incoming);
+      expect(clipboard.writtenImages, hasLength(1));
 
-    await service.processClipboardChange();
-    expect(broadcasts, isEmpty);
-  });
+      await service.processClipboardChange();
+      expect(broadcasts, isEmpty);
+    },
+  );
 
   test('receivedJpegIsNotRebroadcast', () async {
     clipboard = TranscodingWindowsClipboard();
@@ -183,8 +184,10 @@ void main() {
     await service.writeIncoming(incoming);
     expect(clipboard.writtenImages, hasLength(1));
     // The clipboard now holds PNG bytes that hash differently from the JPEG.
-    expect(ContentHasher.imageHash(clipboard.content!.pngBytes!),
-        isNot(ContentHasher.imageHash(jpeg)));
+    expect(
+      ContentHasher.imageHash(clipboard.content!.pngBytes!),
+      isNot(ContentHasher.imageHash(jpeg)),
+    );
 
     await service.processClipboardChange();
     expect(broadcasts, isEmpty);

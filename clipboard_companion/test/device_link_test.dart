@@ -4,26 +4,68 @@ import 'package:clipboard_companion/core/liveness_ping.dart';
 import 'package:clipboard_companion/core/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+/// The status and tracker cases are the same in DeviceLinkTests.swift and
+/// DeviceLinkTests.cs.
 void main() {
   const id = '6dfa617f-028a-41af-a8af-b4f371e62fff';
+  final start = DateTime(2026, 12, 20, 9);
+  DateTime at(int seconds) => start.add(Duration(seconds: seconds));
 
-  test('a link is two-way only with a pong and a recent contact', () {
-    expect(
-      deviceLinkState(outbound: true, inbound: true),
-      DeviceLinkState.twoWay,
+  group('status', () {
+    DeviceStatus status({
+      bool paused = false,
+      bool needsUpdate = false,
+      bool clockOutOfSync = false,
+      bool reachable = false,
+      bool heard = false,
+      bool checking = false,
+    }) => deviceStatus(
+      paused: paused,
+      needsUpdate: needsUpdate,
+      clockOutOfSync: clockOutOfSync,
+      reachable: reachable,
+      heard: heard,
+      checking: checking,
     );
-    expect(
-      deviceLinkState(outbound: true, inbound: false),
-      DeviceLinkState.sendOnly,
-    );
-    expect(
-      deviceLinkState(outbound: false, inbound: true),
-      DeviceLinkState.receiveOnly,
-    );
-    expect(
-      deviceLinkState(outbound: false, inbound: false),
-      DeviceLinkState.offline,
-    );
+
+    test('is connected only when both directions work', () {
+      expect(status(reachable: true, heard: true), DeviceStatus.connected);
+      expect(status(reachable: true), DeviceStatus.sendOnly);
+      expect(status(heard: true), DeviceStatus.receiveOnly);
+      expect(status(), DeviceStatus.offline);
+    });
+
+    test('says it is checking instead of guessing', () {
+      expect(status(checking: true), DeviceStatus.checking);
+      expect(status(checking: true, reachable: true), DeviceStatus.checking);
+      expect(status(checking: true, heard: true), DeviceStatus.checking);
+      expect(
+        status(checking: true, reachable: true, heard: true),
+        DeviceStatus.connected,
+      );
+    });
+
+    test('names what stops syncing before the state of the link', () {
+      expect(
+        status(paused: true, needsUpdate: true, reachable: true, heard: true),
+        DeviceStatus.paused,
+      );
+      expect(
+        status(needsUpdate: true, clockOutOfSync: true),
+        DeviceStatus.needsUpdate,
+      );
+      expect(
+        status(clockOutOfSync: true, heard: true),
+        DeviceStatus.clockOutOfSync,
+      );
+    });
+
+    test('explains every state the user can do something about', () {
+      for (final status in DeviceStatus.values) {
+        if (status.isWarning) expect(status.advice('Mac'), isNotNull);
+      }
+      expect(DeviceStatus.needsUpdate.advice('Mac'), contains('on Mac'));
+    });
   });
 
   test('link-local and loopback sources are not nominated', () {
@@ -34,38 +76,100 @@ void main() {
     expect(nominableHost(''), isNull);
   });
 
-  test('a contact is heard for 15 s and its address nominated for 60 s', () {
-    final tracker = DeviceLinkTracker();
-    final now = DateTime(2026, 12, 20, 9);
-    tracker.noteContact(id.toUpperCase(), '10.0.0.44', isClip: true, now: now);
+  group('tracker', () {
+    late DeviceLinkTracker tracker;
+    setUp(() => tracker = DeviceLinkTracker());
+    void check(int seconds, {required bool answered, bool definite = false}) =>
+        tracker.noteCheck(
+          id,
+          check: tracker.beginCheck(),
+          answered: answered,
+          definite: definite,
+          now: at(seconds),
+        );
 
-    expect(tracker.hearingFrom(now: now), {id});
-    expect(tracker.recentHosts(now: now), {id: '10.0.0.44'});
-    expect(tracker.activityFor(id)?.lastReceivedAt, now);
+    test('a contact is heard for 15 s and its address nominated for 60 s', () {
+      tracker.noteContact(id.toUpperCase(), '10.0.0.44', at(0));
+      expect(tracker.refresh(at(0)), isTrue);
+      expect(tracker.isHeard(id), isTrue);
+      expect(tracker.refresh(at(15)), isFalse);
 
-    final later = now.add(const Duration(seconds: 16));
-    expect(tracker.hearingFrom(now: later), isEmpty);
-    expect(tracker.recentHosts(now: later), {id: '10.0.0.44'});
-    expect(
-      tracker.recentHosts(now: now.add(const Duration(seconds: 61))),
-      isEmpty,
-    );
+      expect(tracker.refresh(at(16)), isTrue);
+      expect(tracker.isHeard(id), isFalse);
+      expect(tracker.recentHosts(at(60)), {id: '10.0.0.44'});
+      expect(tracker.recentHosts(at(61)), isEmpty);
+    });
 
-    tracker.retain({});
-    expect(tracker.activityFor(id), isNull);
-  });
+    test('a contact without a usable address keeps the last good one', () {
+      tracker.noteContact(id, '10.0.0.44', at(0));
+      tracker.noteContact(id, 'fe80::1c2f', at(5));
+      expect(tracker.recentHosts(at(5)), {id: '10.0.0.44'});
+    });
 
-  test('a send outcome keeps the last received time', () {
-    final tracker = DeviceLinkTracker();
-    final received = DateTime(2026, 12, 20, 9);
-    final sent = received.add(const Duration(minutes: 1));
-    tracker.noteContact(id, '10.0.0.44', isClip: true, now: received);
-    tracker.recordOutcomes({id: ClipDeliveryOutcome.refused}, now: sent);
+    test('one missed check does not make a device unreachable, two do', () {
+      check(0, answered: true);
+      check(5, answered: false);
+      expect(tracker.isReachable(id), isTrue);
+      check(10, answered: true);
+      check(15, answered: false);
+      expect(tracker.isReachable(id), isTrue);
+      check(20, answered: false);
+      expect(tracker.isReachable(id), isFalse);
+    });
 
-    final activity = tracker.activityFor(id)!;
-    expect(activity.lastSentAt, sent);
-    expect(activity.lastSendOutcome?.failureMessage, contains('paused'));
-    expect(activity.lastReceivedAt, received);
+    test('a definite miss counts at once', () {
+      check(0, answered: true);
+      check(5, answered: false, definite: true);
+      expect(tracker.isReachable(id), isFalse);
+    });
+
+    test('a slow check cannot undo a newer one', () {
+      final slow = tracker.beginCheck();
+      check(1, answered: true);
+      tracker.noteCheck(
+        id,
+        check: slow,
+        answered: false,
+        definite: true,
+        now: at(2),
+      );
+      expect(tracker.isReachable(id), isTrue);
+    });
+
+    test('knows since when both directions work', () {
+      check(0, answered: true);
+      tracker.refresh(at(0));
+      expect(tracker.connectedSince(id), isNull);
+
+      tracker.noteContact(id, '10.0.0.44', at(3));
+      tracker.refresh(at(3));
+      check(5, answered: true);
+      tracker.refresh(at(5));
+      expect(tracker.connectedSince(id), at(3));
+
+      tracker.refresh(at(30));
+      expect(tracker.connectedSince(id), isNull);
+    });
+
+    test('gives a device time to check in before calling it one-way', () {
+      expect(tracker.isSettling(id, at(0)), isTrue);
+      check(0, answered: true);
+      expect(tracker.isSettling(id, at(14)), isTrue);
+      expect(tracker.isSettling(id, at(15)), isFalse);
+      check(16, answered: false, definite: true);
+      expect(tracker.isSettling(id, at(16)), isFalse);
+    });
+
+    test('forgets unpaired devices', () {
+      tracker.noteContact(id, '10.0.0.44', at(0));
+      check(0, answered: true);
+      tracker.refresh(at(0));
+      tracker.retain({});
+      expect(tracker.isHeard(id), isFalse);
+      expect(tracker.reachableIds, isEmpty);
+      expect(tracker.recentHosts(at(0)), isEmpty);
+      expect(tracker.connectedSince(id), isNull);
+    });
   });
 
   test(

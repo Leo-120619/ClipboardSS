@@ -74,19 +74,21 @@ const upgradeRequiredBody = {
 };
 
 class ClipServer {
+  static const defaultPort = 51888;
+
   final DeviceIdentity identity;
   final PairingCoordinator pairingCoordinator;
   final PairedDeviceStore pairedStore;
-  final Function(ClipPayload) onClipReceived;
+  final void Function(ClipPayload payload, String sourceDeviceId)
+  onClipReceived;
   final FileReceiver? fileReceiver;
 
   /// Shared with [fileReceiver] in production (one guard per process).
   final ReplayGuard replayGuard;
 
-  /// Called for every request a paired device authenticated with its pair key (a
-  /// ping answered with a pong, or an accepted clip), with the address it came from.
-  void Function(String deviceId, String remoteHost, {required bool isClip})?
-  onAuthenticatedContact;
+  /// Called for every request a paired device authenticated with its pair key (an
+  /// answered ping, an accepted clip, a file request), with the address it came from.
+  void Function(String deviceId, String remoteHost)? onAuthenticatedContact;
 
   static String _remoteHost(Request request) =>
       (request.context['shelf.io.connection_info'] as HttpConnectionInfo?)
@@ -94,6 +96,8 @@ class ClipServer {
           .address ??
       '';
 
+  /// The port to listen on; 0 picks a free one.
+  final int _requestedPort;
   HttpServer? _server;
   int get port => _server?.port ?? 0;
 
@@ -104,7 +108,9 @@ class ClipServer {
     required this.onClipReceived,
     this.fileReceiver,
     ReplayGuard? replayGuard,
-  }) : replayGuard = replayGuard ?? ReplayGuard();
+    int port = defaultPort,
+  }) : replayGuard = replayGuard ?? ReplayGuard(),
+       _requestedPort = port;
 
   static String identityBody(String deviceId, String deviceName) => jsonEncode({
     'deviceId': deviceId,
@@ -157,7 +163,11 @@ class ClipServer {
     final handler = buildHandler();
 
     try {
-      _server = await io.serve(handler, InternetAddress.anyIPv4, 51888);
+      _server = await io.serve(
+        handler,
+        InternetAddress.anyIPv4,
+        _requestedPort,
+      );
     } on SocketException catch (e) {
       throw ClipServerStartException(startErrorMessage(e));
     }
@@ -292,7 +302,6 @@ class ClipServer {
         onAuthenticatedContact?.call(
           envelope.sourceDeviceId,
           _remoteHost(request),
-          isClip: false,
         );
       }
       return Response(
@@ -349,12 +358,11 @@ class ClipServer {
       if (payload == null) {
         return Response(400, body: 'Invalid image payload');
       }
-      onClipReceived(payload);
       onAuthenticatedContact?.call(
         envelope.sourceDeviceId,
         _remoteHost(request),
-        isClip: true,
       );
+      onClipReceived(payload, envelope.sourceDeviceId);
 
       return Response.ok('OK');
     } on BodyTooLargeException {
@@ -373,12 +381,29 @@ class ClipServer {
     headers: {'Content-Type': 'application/json'},
   );
 
-  Future<Response> _handleFileOffer(Request request) async {
+  Future<Response> _handleFileOffer(Request request) =>
+      _handleFileControl(request, (receiver) => receiver.handleOffer);
+
+  /// A sealed offer, finish or cancel.
+  Future<Response> _handleFileControl(
+    Request request,
+    Future<FileTransferResponse> Function(ClipEnvelope envelope) Function(
+      FileReceiver receiver,
+    )
+    handler,
+  ) async {
     final receiver = fileReceiver;
     if (receiver == null) return Response.notFound('Not Found');
     try {
       final envelope = ClipEnvelope.fromJson(await _readJsonCapped(request));
-      return _fileResponse(await receiver.handleOffer(envelope));
+      final result = await handler(receiver)(envelope);
+      if (result.authenticated) {
+        onAuthenticatedContact?.call(
+          envelope.sourceDeviceId,
+          _remoteHost(request),
+        );
+      }
+      return _fileResponse(result);
     } on BodyTooLargeException {
       return _payloadTooLarge();
     } catch (e) {
@@ -413,29 +438,9 @@ class ClipServer {
     return _fileResponse(await receiver.handleChunk(transferId, index, body));
   }
 
-  Future<Response> _handleFileFinish(Request request) async {
-    final receiver = fileReceiver;
-    if (receiver == null) return Response.notFound('Not Found');
-    try {
-      final envelope = ClipEnvelope.fromJson(await _readJsonCapped(request));
-      return _fileResponse(await receiver.handleFinish(envelope));
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
-    } catch (e) {
-      return Response(400, body: jsonEncode({'status': 'error'}));
-    }
-  }
+  Future<Response> _handleFileFinish(Request request) =>
+      _handleFileControl(request, (receiver) => receiver.handleFinish);
 
-  Future<Response> _handleFileCancel(Request request) async {
-    final receiver = fileReceiver;
-    if (receiver == null) return Response.notFound('Not Found');
-    try {
-      final envelope = ClipEnvelope.fromJson(await _readJsonCapped(request));
-      return _fileResponse(await receiver.handleCancel(envelope));
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
-    } catch (e) {
-      return Response(400, body: jsonEncode({'status': 'error'}));
-    }
-  }
+  Future<Response> _handleFileCancel(Request request) =>
+      _handleFileControl(request, (receiver) => receiver.handleCancel);
 }

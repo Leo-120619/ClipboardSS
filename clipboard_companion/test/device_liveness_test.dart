@@ -15,12 +15,6 @@ import 'dart:async';
 import 'file_transfer_test_support.dart';
 
 void main() {
-  test('disconnect is shown only for an enabled device that is online', () {
-    expect(isDeviceConnectionActive(enabled: true, online: true), isTrue);
-    expect(isDeviceConnectionActive(enabled: true, online: false), isFalse);
-    expect(isDeviceConnectionActive(enabled: false, online: true), isFalse);
-  });
-
   test('network lifecycle transitions run in request order', () async {
     final queue = AsyncOperationQueue();
     final releaseFirst = Completer<void>();
@@ -302,7 +296,7 @@ void main() {
           pairedStore: store,
         ),
         pairedStore: store,
-        onClipReceived: (_) {},
+        onClipReceived: (_, _) {},
       ).buildHandler();
     }
 

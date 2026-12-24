@@ -153,7 +153,7 @@ class _Loopback {
       identity: target.coordinator.identity,
       pairingCoordinator: target.coordinator,
       pairedStore: target.pairedStore,
-      onClipReceived: (_) {},
+      onClipReceived: (_, _) {},
     ).buildHandler();
     client = MockClient((request) async {
       requests.add(request.url);
@@ -452,7 +452,7 @@ void main() {
       identity: h.coordinator.identity,
       pairingCoordinator: h.coordinator,
       pairedStore: h.pairedStore,
-      onClipReceived: (_) {},
+      onClipReceived: (_, _) {},
     ).buildHandler();
 
     final response = await handler(

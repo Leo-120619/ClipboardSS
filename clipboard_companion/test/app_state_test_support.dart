@@ -19,29 +19,38 @@ import 'file_transfer_test_support.dart';
 /// and look like they came from the sender's address. Unknown hosts are
 /// unreachable.
 class FakeLan {
-  final Map<String, shelf.Handler> _hosts = {};
+  final Map<String, ({shelf.Handler handler, Zone zone})> _hosts = {};
 
   /// `METHOD path` of every request delivered to each host.
   final Map<String, List<String>> requests = {};
 
-  void attach(String host, shelf.Handler handler) => _hosts[host] = handler;
+  /// The handler runs in the zone it was attached in, so that what an app sends
+  /// while answering comes from its own address.
+  void attach(String host, shelf.Handler handler) =>
+      _hosts[host] = (handler: handler, zone: Zone.current);
   void detach(String host) => _hosts.remove(host);
 
+  /// Runs [body] so that every request it makes comes from [sourceHost].
+  T from<T>(String sourceHost, T Function() body) =>
+      http.runWithClient(body, () => clientFor(sourceHost));
+
   http.Client clientFor(String sourceHost) => MockClient((request) async {
-    final handler = _hosts[request.url.host];
-    if (handler == null) {
+    final target = _hosts[request.url.host];
+    if (target == null) {
       throw SocketException('No route to ${request.url.host}');
     }
     (requests[request.url.host] ??= []).add(
       '${request.method} ${request.url.path}',
     );
-    final response = await handler(
-      shelf.Request(
-        request.method,
-        request.url,
-        headers: request.headers,
-        body: request.bodyBytes,
-        context: {'shelf.io.connection_info': _Connection(sourceHost)},
+    final response = await target.zone.run(
+      () async => target.handler(
+        shelf.Request(
+          request.method,
+          request.url,
+          headers: request.headers,
+          body: request.bodyBytes,
+          context: {'shelf.io.connection_info': _Connection(sourceHost)},
+        ),
       ),
     );
     return http.Response.bytes(
@@ -97,28 +106,31 @@ void mockAppStatePlugins() {
   });
 }
 
-/// A started app at [host] on [lan], paired with [peerId] at [peerHost].
+/// A started app at [host] on [lan], paired with [peerId] at [peerHost] if given.
 Future<AppState> startAppState(
   FakeLan lan, {
   required String host,
-  required String peerId,
-  required SecretKey key,
+  String? peerId,
+  SecretKey? key,
   String peerName = 'Mac',
   String? peerHost,
-}) => http.runWithClient(() async {
+  DateTime Function()? now,
+}) => lan.from(host, () async {
   SharedPreferences.setMockInitialValues({});
-  final state = AppState();
+  final state = AppState(serverPort: 0, now: now);
   await state.init(await SharedPreferences.getInstance());
-  await state.pairedStore.addDevice(
-    PairedDevice(id: peerId, name: peerName, host: peerHost),
-    key,
-  );
+  if (peerId != null) {
+    await state.pairedStore.addDevice(
+      PairedDevice(id: peerId, name: peerName, host: peerHost),
+      key!,
+    );
+  }
   await state.startSyncServices();
   expect(state.startupError, isNull);
   expect(state.isReady, isTrue);
   lan.attach(host, state.clipServer.buildHandler());
   return state;
-}, () => lan.clientFor(host));
+});
 
 /// Posts what [peerId] would send to [recipientId] at [host], sealed with the
 /// pair key.
@@ -147,4 +159,33 @@ Future<http.Response> postSealed(
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode(envelope.toJson()),
       );
+}
+
+/// Pairs [guest] with [host], each user confirming the number they see.
+Future<void> pairApps(
+  FakeLan lan, {
+  required AppState host,
+  required String hostAddress,
+  required AppState guest,
+  required String guestAddress,
+}) async {
+  final code = host.startHosting();
+  await lan.from(
+    guestAddress,
+    () => guest.joinWithCode(
+      code,
+      Peer(
+        id: host.identity.id,
+        name: host.identity.name,
+        host: hostAddress,
+        port: 51888,
+      ),
+    ),
+  );
+  expect(guest.lastError, isNull);
+  expect(guest.joinComparison?.confirmCode, host.hostComparison?.confirmCode);
+  final confirmed = lan.from(guestAddress, guest.confirmJoin);
+  host.confirmHostedPairing();
+  await confirmed;
+  expect(guest.lastError, isNull);
 }

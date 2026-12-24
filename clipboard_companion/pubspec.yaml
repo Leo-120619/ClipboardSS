@@ -44,7 +44,6 @@ dependencies:
   crypto: ^3.0.7
   shared_preferences: ^2.5.5
   provider: ^6.1.5+1
-  google_fonts: ^8.1.0
   image_picker: ^1.2.3
   tray_manager: ^0.5.3
   window_manager: ^0.5.2
@@ -82,6 +81,12 @@ flutter:
   assets:
     - ../Assets/clipboard.png
     - assets/app_icon.ico
+
+  # Bundled, so that the app never has to download it.
+  fonts:
+    - family: Plus Jakarta Sans
+      fonts:
+        - asset: assets/fonts/PlusJakartaSans.ttf
 
   # To add assets to your application, add an assets section, like this:
   # assets:

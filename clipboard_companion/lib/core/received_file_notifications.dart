@@ -3,11 +3,20 @@ import 'dart:io';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+/// Shows the file at [path] in Explorer. False when it is gone, or this is not
+/// Windows.
+bool revealInFolder(String path) {
+  if (!Platform.isWindows || !File(path).existsSync()) return false;
+  Process.start('explorer.exe', <String>['/select,', path]);
+  return true;
+}
+
 abstract class ReceivedFileNotifications {
   Future<void> initialize();
   Future<void> showReceivedFile({
     required String transferId,
     required String fileName,
+    required String deviceName,
     String? savedPath,
   });
 }
@@ -62,6 +71,7 @@ class LocalReceivedFileNotifications implements ReceivedFileNotifications {
   Future<void> showReceivedFile({
     required String transferId,
     required String fileName,
+    required String deviceName,
     String? savedPath,
   }) async {
     if (!_initialized || !_notifiedTransfers.add(transferId)) return;
@@ -80,7 +90,9 @@ class LocalReceivedFileNotifications implements ReceivedFileNotifications {
       );
       await _plugin.show(
         id: transferId.hashCode & 0x7fffffff,
-        title: 'File received',
+        title: deviceName.isEmpty
+            ? 'File received'
+            : 'File received from $deviceName',
         body: fileName,
         notificationDetails: details,
         payload: jsonEncode(<String, String?>{
@@ -99,8 +111,8 @@ class LocalReceivedFileNotifications implements ReceivedFileNotifications {
     try {
       final value = jsonDecode(payload) as Map<String, dynamic>;
       final path = value['savedPath'] as String?;
-      if (Platform.isWindows && path != null && File(path).existsSync()) {
-        Process.start('explorer.exe', <String>['/select,', path]);
+      if (path != null && revealInFolder(path)) {
+        return;
       } else if ((Platform.isAndroid || Platform.isIOS) &&
           openMobileDownloads != null) {
         openMobileDownloads!();

@@ -1,0 +1,323 @@
+import 'dart:io';
+
+import 'package:clipboard_companion/core/app_state.dart';
+import 'package:clipboard_companion/core/content_hasher.dart';
+import 'package:clipboard_companion/core/crypto_utils.dart';
+import 'package:clipboard_companion/core/device_activity.dart';
+import 'package:clipboard_companion/core/device_link.dart';
+import 'package:clipboard_companion/core/models.dart';
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'app_state_test_support.dart';
+import 'file_transfer_test_support.dart';
+
+/// Two real apps, "phone" and "pc", on an in-memory network.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const phoneHost = '10.0.0.1';
+  const pcHost = '10.0.0.2';
+
+  late FakeLan lan;
+  late DateTime now;
+  late AppState phone;
+  late AppState pc;
+
+  setUp(() async {
+    mockAppStatePlugins();
+    lan = FakeLan();
+    now = DateTime.now();
+    phone = await startAppState(lan, host: phoneHost, now: () => now);
+    pc = await startAppState(lan, host: pcHost, now: () => now);
+    phone.identity.name = 'Phone';
+    pc.identity.name = 'PC';
+    addTearDown(phone.dispose);
+    addTearDown(pc.dispose);
+  });
+
+  Future<void> pair() async {
+    await pairApps(
+      lan,
+      host: pc,
+      hostAddress: pcHost,
+      guest: phone,
+      guestAddress: phoneHost,
+    );
+    // Both check each other as soon as they are paired.
+    await pumpEventQueue(times: 200);
+  }
+
+  DeviceStatus statusOnPhone() =>
+      phone.statusOf(phone.pairedDevice(pc.identity.id)!);
+  Future<void> phoneChecks() =>
+      lan.from(phoneHost, phone.refreshDeviceLiveness);
+  Future<void> pcChecks() => lan.from(pcHost, pc.refreshDeviceLiveness);
+
+  ClipPayload clip(String text) => ClipPayload(
+    id: text,
+    type: ClipType.text,
+    createdAt: now,
+    text: text,
+    contentHash: ContentHasher.textHash(text),
+    sourceDeviceName: 'Phone',
+  );
+
+  test(
+    'two devices are shown connected right after pairing, and since when',
+    () async {
+      await pair();
+      expect(phone.lastPaired?.name, 'PC');
+      expect(pc.lastPaired?.name, 'Phone');
+      expect(statusOnPhone(), DeviceStatus.connected);
+      expect(
+        pc.statusOf(pc.pairedDevice(phone.identity.id)!),
+        DeviceStatus.connected,
+      );
+      expect(phone.links.connectedSince(pc.identity.id), now);
+    },
+  );
+
+  test(
+    'a device that is switched off goes offline after two missed checks',
+    () async {
+      await pair();
+      lan.detach(pcHost);
+      now = now.add(const Duration(seconds: 5));
+      await phoneChecks();
+      expect(statusOnPhone(), DeviceStatus.connected);
+
+      now = now.add(const Duration(seconds: 15));
+      await phoneChecks();
+      expect(statusOnPhone(), DeviceStatus.offline);
+      expect(phone.links.connectedSince(pc.identity.id), isNull);
+      expect(
+        phone.activity.timesFor(pc.identity.id).lastSeenAt,
+        now.subtract(const Duration(seconds: 20)),
+      );
+    },
+  );
+
+  test('a link that works one way only says which way', () async {
+    await pair();
+    // The PC stops answering but still reaches the phone, like behind a firewall.
+    lan.detach(pcHost);
+    for (var i = 0; i < 2; i++) {
+      now = now.add(const Duration(seconds: 5));
+      await phoneChecks();
+      await pcChecks();
+    }
+    expect(statusOnPhone(), DeviceStatus.receiveOnly);
+  });
+
+  test('a clip is listed on both sides with the device and the time', () async {
+    await pair();
+    final summary = await phone.sendClip(clip('secret text'));
+    expect(summary.message, 'Sent to PC.');
+
+    final sent = phone.activity.entries.single;
+    expect((sent.title, sent.deviceName, sent.isSent), ('Text', 'PC', true));
+    expect(sent.status, ActivityStatus.done);
+    final received = pc.activity.entries.single;
+    expect((received.deviceName, received.isSent), ('Phone', false));
+    expect(phone.activity.timesFor(pc.identity.id).lastSentAt, now);
+    expect(pc.activity.timesFor(phone.identity.id).lastReceivedAt, now);
+    // The list says that something was sent, never what.
+    expect(phone.activity.toJson().toString(), isNot(contains('secret')));
+  });
+
+  test(
+    'a device that is off is a failure when sending by hand, not for every copy',
+    () async {
+      await pair();
+      lan.detach(pcHost);
+      now = now.add(const Duration(seconds: 20));
+      await phoneChecks();
+      await phoneChecks();
+      expect(statusOnPhone(), DeviceStatus.offline);
+
+      await phone.sendClip(clip('copied'), automatic: true);
+      expect(phone.activity.entries, isEmpty);
+
+      final summary = await phone.sendClip(clip('sent by hand'));
+      expect(summary.message, 'Not sent to PC. It could not be reached.');
+      expect(phone.activity.entries.single.status, ActivityStatus.failed);
+      expect(phone.activity.timesFor(pc.identity.id).lastFailedAt, now);
+    },
+  );
+
+  test('a paused device refuses, and the sender is told', () async {
+    await pair();
+    await lan.from(pcHost, () => pc.setDevicePaused(phone.identity.id, true));
+    expect(
+      pc.statusOf(pc.pairedDevice(phone.identity.id)!),
+      DeviceStatus.paused,
+    );
+
+    final summary = await phone.sendClip(clip('hello'));
+    expect(summary.message, startsWith('Not sent to PC. Sync is paused there'));
+    expect(pc.clips, isEmpty);
+
+    await lan.from(pcHost, () => pc.setDevicePaused(phone.identity.id, false));
+    expect((await phone.sendClip(clip('again'))).message, 'Sent to PC.');
+  });
+
+  test('a file is followed from start to finish on both sides', () async {
+    await pair();
+    final file = File('${makeTempDir('send').path}/report.pdf')
+      ..writeAsBytesSync(List<int>.filled(2000, 7));
+    final failure = await lan.from(
+      phoneHost,
+      () => phone.sendFileTo(file, pc.identity.id),
+    );
+    expect(failure, isNull);
+
+    final sent = phone.activity.entries.single;
+    expect((sent.title, sent.byteCount), ('report.pdf', 2000));
+    expect(sent.status, ActivityStatus.done);
+    await pumpEventQueue();
+    final received = pc.activity.entries.single;
+    expect((received.title, received.byteCount), ('report.pdf', 2000));
+    expect(
+      (received.deviceName, received.status),
+      ('Phone', ActivityStatus.done),
+    );
+    expect(File(received.savedPath!).lengthSync(), 2000);
+    expect(phone.activity.active, isEmpty);
+  });
+
+  test(
+    'files chosen while others are being sent wait for their turn',
+    () async {
+      await pair();
+      final folder = makeTempDir('send').path;
+      final files = [
+        for (final name in ['a.txt', 'b.txt', 'c.txt'])
+          File('$folder/$name')..writeAsStringSync(name),
+      ];
+      await lan.from(
+        phoneHost,
+        () => Future.wait([
+          phone.sendFilesTo(files.sublist(0, 2), pc.identity.id),
+          phone.sendFilesTo(files.sublist(2), pc.identity.id),
+        ]),
+      );
+      await pumpEventQueue();
+      expect(pc.activity.entries.map((e) => e.title), [
+        'c.txt',
+        'b.txt',
+        'a.txt',
+      ]);
+    },
+  );
+
+  test('a file that cannot be sent says why in plain words', () async {
+    await pair();
+    final file = File('${makeTempDir('send').path}/a.txt')
+      ..writeAsStringSync('hi');
+    Future<String?> send() =>
+        lan.from(phoneHost, () => phone.sendFileTo(file, pc.identity.id));
+
+    await pc.setSyncPaused(true);
+    expect(await send(), 'Sync is paused on PC.');
+    expect(phone.activity.entries.first.detail, 'Sync is paused on PC.');
+
+    await phone.setDevicePaused(pc.identity.id, true);
+    expect(await send(), 'PC is paused. Resume it to send.');
+  });
+
+  test('either side can stop a file that is on its way', () async {
+    await pair();
+    final phoneId = phone.identity.id;
+    final key = (await pc.pairedStore.getKey(phoneId))!;
+    Future<PreparedTransfer> offer() async {
+      final transfer = await prepareTransfer(
+        data: List<int>.generate(10, (i) => i),
+        chunkSize: 4,
+        peerId: phoneId,
+        key: key,
+        recipientId: pc.identity.id,
+      );
+      expect(
+        (await pc.fileReceiver.handleOffer(transfer.offer)).statusCode,
+        200,
+      );
+      await pumpEventQueue();
+      return transfer;
+    }
+
+    final first = await offer();
+    expect(pc.activity.active.single.deviceName, 'Phone');
+    await pc.cancelTransfer(first.transferId);
+    await pumpEventQueue();
+    expect(pc.activity.active, isEmpty);
+    expect(pc.activity.entries.first.status, ActivityStatus.cancelled);
+    expect(
+      (await pc.fileReceiver.handleChunk(
+        first.transferId,
+        0,
+        first.chunks[0],
+      )).statusCode,
+      410,
+    );
+
+    // Pausing the device ends what it was sending.
+    await offer();
+    await pc.setDevicePaused(phoneId, true);
+    await pumpEventQueue();
+    expect(pc.activity.active, isEmpty);
+  });
+
+  test('unpairing forgets the device and what was exchanged with it', () async {
+    await pair();
+    await phone.sendClip(clip('hello'));
+    await phone.unpairDevice(pc.identity.id);
+    expect(phone.pairedStore.devices, isEmpty);
+    expect(phone.activity.entries, isEmpty);
+    expect(phone.activity.timesFor(pc.identity.id).isEmpty, isTrue);
+  });
+
+  test('the list and the last times are still there after a restart', () async {
+    await pair();
+    await phone.sendClip(clip('hello'));
+    await pumpEventQueue();
+
+    // The PC was started last, so the current preferences are its own.
+    final restarted = AppState(serverPort: 0, now: () => now);
+    addTearDown(restarted.dispose);
+    await restarted.init(await SharedPreferences.getInstance());
+    expect(restarted.identity.id, pc.identity.id);
+    expect(restarted.activity.entries.single.deviceName, 'Phone');
+    final times = restarted.activity.timesFor(phone.identity.id);
+    expect((times.lastReceivedAt, times.lastSeenAt), (now, now));
+  });
+
+  test('the name other devices see can be changed and is kept', () async {
+    await phone.renameThisDevice('  Ada\u202Es phone ');
+    expect(phone.identity.name, 'Adas phone');
+    await pair();
+    expect(pc.pairedStore.devices.single.name, 'Adas phone');
+    await phone.renameThisDevice('');
+    expect(phone.identity.name, 'Android Device');
+  });
+
+  test(
+    'a ping, clip or file request from an unpaired device changes nothing',
+    () async {
+      final stranger = SecretKey(List<int>.filled(32, 1));
+      final response = await postSealed(
+        lan,
+        phoneHost,
+        '/v1/clip',
+        clip('x').toJson(),
+        purpose: EnvelopePurpose.clip,
+        peerId: '550e8400-e29b-41d4-a716-446655440000',
+        recipientId: phone.identity.id,
+        key: stranger,
+      );
+      expect(response.statusCode, 401);
+      expect(phone.activity.entries, isEmpty);
+      expect(phone.links.recentHosts(now), isEmpty);
+    },
+  );
+}

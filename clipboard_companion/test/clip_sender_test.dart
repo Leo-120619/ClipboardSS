@@ -3,6 +3,7 @@ import 'dart:async';
 
 import 'package:clipboard_companion/core/clip_sender.dart';
 import 'package:clipboard_companion/core/crypto_utils.dart';
+import 'package:clipboard_companion/core/device_link.dart';
 import 'package:clipboard_companion/core/models.dart';
 import 'package:clipboard_companion/core/paired_device_store.dart';
 import 'package:cryptography/cryptography.dart';
@@ -47,11 +48,8 @@ void main() {
       ),
     ]);
 
-    expect(result.successCount, 0);
-    expect(result.failureCount, 1);
-    expect(result.skippedUnpairedCount, 1);
-    expect(result.hasVisiblePeers, isTrue);
-    expect(result.hasPairedTargets, isTrue);
+    expect(result.outcomes, {pairedId: ClipDeliveryOutcome.unreachable});
+    expect(result.message, 'Not sent to Mac. It could not be reached.');
   });
 
   test('broadcast wraps IPv6 literal hosts in URLs', () async {
@@ -84,7 +82,7 @@ void main() {
       Peer(id: peerId, name: 'Mac', host: 'fe80::1', port: 8080),
     ]);
 
-    expect(result.successCount, 1);
+    expect(result.message, 'Sent to Mac.');
     expect(observedUrl, Uri.parse('http://[fe80::1]:8080/v1/clip'));
   });
 
@@ -114,7 +112,7 @@ void main() {
       Peer(id: peerId, name: 'Mac', host: '10.0.0.2', port: 51888),
     ]);
 
-    expect(result.failureCount, 1);
+    expect(result.outcomes, {peerId: ClipDeliveryOutcome.unreachable});
   });
 
   test(
@@ -162,8 +160,14 @@ void main() {
         ),
       ]);
 
-      expect(result.successCount, 1);
-      expect(result.needsUpdateCount, 1);
+      expect(result.outcomes, {
+        currentId: ClipDeliveryOutcome.delivered,
+        outdatedId: ClipDeliveryOutcome.needsUpdate,
+      });
+      expect(
+        result.message,
+        'Sent to Mac. Not sent to Old. ClipboardSS needs an update there.',
+      );
       expect(bodies, hasLength(1));
       final envelope = ClipEnvelope.fromJson(jsonDecode(bodies.single));
       expect(envelope.v, 2);
@@ -205,8 +209,7 @@ void main() {
       Peer(id: peerId, name: 'Mac', host: '10.0.0.2', port: 51888),
     ]);
 
-    expect(result.failureCount, 1);
-    expect(result.needsUpdateCount, 1);
+    expect(result.outcomes, {peerId: ClipDeliveryOutcome.needsUpdate});
   });
 
   test(
@@ -238,15 +241,54 @@ void main() {
         Peer(id: peerId, name: 'Mac', host: '10.0.0.2', port: 51888),
       ]);
 
-      expect(result.failureCount, 1);
-      expect(result.needsUpdateCount, 0);
-      expect(result.clockOutOfSyncPeerNames, ['Mac']);
-      expect(
-        clockOutOfSyncMessage(result.clockOutOfSyncPeerNames),
-        'Clock out of sync with Mac.',
-      );
+      expect(result.message, 'Not sent to Mac. The clocks are out of sync.');
     },
   );
+
+  test('one device that never answers does not hold up the others', () async {
+    SharedPreferences.setMockInitialValues({});
+    final pairedStore = PairedDeviceStore(
+      await SharedPreferences.getInstance(),
+      keyStorage: FakePairKeyStorage(),
+    );
+    final peers = [
+      for (final (i, name) in ['Silent', 'Mac', 'PC'].indexed)
+        Peer(id: 'device-$i', name: name, host: '10.0.0.$i', port: 51888),
+    ];
+    for (final peer in peers) {
+      await pairedStore.addDevice(
+        PairedDevice(id: peer.id, name: peer.name),
+        SecretKey(List<int>.filled(32, 1)),
+      );
+    }
+    final silent = Completer<http.Response>();
+    final reached = <String>[];
+    final sender = ClipSender(
+      identity: DeviceIdentity(id: 'me', name: 'Android'),
+      pairedStore: pairedStore,
+      client: MockClient((request) async {
+        if (request.url.host == '10.0.0.0') return silent.future;
+        reached.add(request.url.host);
+        // The others got it: only now does the first one refuse.
+        if (reached.length == 2) silent.complete(http.Response('', 401));
+        return http.Response('OK', 200);
+      }),
+      requestTimeout: const Duration(seconds: 5),
+    );
+
+    final result = await sender.broadcast(_clip(), peers);
+
+    expect(
+      result.message,
+      'Sent to Mac and PC. Not sent to Silent. '
+      'Sync is paused there, or it is no longer paired with this device.',
+    );
+  });
+
+  test('says so when there is nothing to send to', () async {
+    expect(const ClipSendSummary().message, contains('no device to send to'));
+    expect(const ClipSendSummary.paused().message, contains('Sync is paused'));
+  });
 }
 
 ClipPayload _clip() {

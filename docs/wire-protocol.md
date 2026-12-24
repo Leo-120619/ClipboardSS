@@ -189,12 +189,12 @@ Responder order: undecodable body `400`; `v` check `426`; sender not paired `401
 open failure `401`; replay guard (`400 {"status":"stale"}` / `409 {"status":"replayed"}`,
 the shared guard); then the pong. The responder's local **pause** switch is not checked:
 liveness reports reachability, and a paused device still refuses content with `401`.
+(The `401` body is empty on the Mac and `{"status":"unauthorized"}` on Dart and C#.)
 
 "Paused" means the user paused that device, or paused sync for every device ("Pause sync").
 Either way content is refused with `401`, never accepted and dropped: the sender must not be told
 a clip arrived when it did not. Pausing also ends transfers already under way (`410` to the
 sender's next chunk).
-(The `401` body is empty on the Mac and `{"status":"unauthorized"}` on Dart and C#.)
 
 Caller validation: the ping counts as **alive** only if all of these hold:
 

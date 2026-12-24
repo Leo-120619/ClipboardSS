@@ -27,7 +27,7 @@ class ClipboardSyncService {
   });
 
   final WindowsClipboard clipboard;
-  final String deviceName;
+  final String Function() deviceName;
   final Future<void> Function(ClipPayload clip) broadcast;
 
   /// Content hash of the newest stored clip, used for duplicate suppression.
@@ -80,7 +80,7 @@ class ClipboardSyncService {
             createdAt: DateTime.now(),
             text: text,
             contentHash: hash,
-            sourceDeviceName: deviceName,
+            sourceDeviceName: deviceName(),
           )
         : ClipPayload(
             id: const Uuid().v4(),
@@ -89,7 +89,7 @@ class ClipboardSyncService {
             imageBase64: base64Encode(png!),
             imageExtension: 'png',
             contentHash: hash,
-            sourceDeviceName: deviceName,
+            sourceDeviceName: deviceName(),
           );
     await broadcast(clip);
   }
