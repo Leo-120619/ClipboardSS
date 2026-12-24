@@ -90,6 +90,10 @@ final class AppModel: ObservableObject {
     private var checkingDeviceIds: Set<UUID> = []
     /// Devices being pinged back because they contacted us while we could not reach them.
     private var probedDeviceIds: Set<UUID> = []
+    /// A device is being looked for, or its answer is still to be taken in.
+    var isCheckingDevices: Bool {
+        isCheckingAllDevices || !checkingDeviceIds.isEmpty || !probedDeviceIds.isEmpty
+    }
     private var isCheckingAllDevices = false
     /// Failed clip sends the user was told about, until one to that device goes through.
     private var reportedClipFailures: [UUID: ClipDeliveryOutcome] = [:]

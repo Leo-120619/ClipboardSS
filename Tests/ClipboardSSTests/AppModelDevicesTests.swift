@@ -707,9 +707,12 @@ private final class Lan {
         return url
     }
 
-    /// Gives the apps time for what they do on their own, such as pinging a device back.
+    /// Waits for what the apps do on their own, such as pinging a device back. An answer that was
+    /// delivered may still have to be taken in; that must not happen after a test moved the clock.
     func settle() async throws {
-        repeat { try await Task.sleep(for: .milliseconds(20)) } while underWay > 0
+        repeat {
+            try await Task.sleep(for: .milliseconds(20))
+        } while underWay > 0 || apps.values.contains { $0.model.isCheckingDevices }
     }
 
     func deliver(_ data: Data, from sender: UUID, to host: String) async throws -> Data {
