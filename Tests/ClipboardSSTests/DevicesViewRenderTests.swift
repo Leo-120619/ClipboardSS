@@ -13,7 +13,7 @@ import Testing
 struct DevicesViewRenderTests {
     @Test("every state can be drawn, in light and dark", arguments: DevicesPageState.allCases, [false, true])
     func draws(state: DevicesPageState, isDark: Bool) async throws {
-        let image = try await picture(of: state.makeView(), isDark: isDark)
+        let image = try await picture(of: state.makeScene(), isDark: isDark)
         #expect(Self.colourCount(image) > 4)
 
         guard let folder = ProcessInfo.processInfo.environment["DEVICES_PICTURES"] else { return }
@@ -23,9 +23,9 @@ struct DevicesViewRenderTests {
     }
 
     /// The view as it looks in a window, at two pixels per point.
-    private func picture(of view: AnyView, isDark: Bool) async throws -> NSBitmapImageRep {
+    private func picture(of scene: PageScene, isDark: Bool) async throws -> NSBitmapImageRep {
         _ = NSApplication.shared
-        let hosting = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
+        let hosting = NSHostingView(rootView: scene.view.background(Color(nsColor: .windowBackgroundColor)))
         let size = hosting.fittingSize
         let window = NSWindow(
             contentRect: CGRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
@@ -38,6 +38,10 @@ struct DevicesViewRenderTests {
         defer { window.close() }
         // Until what the page does when it appears is done.
         try await Task.sleep(for: .milliseconds(300))
+        if let whileShown = scene.whileShown {
+            try await whileShown()
+            try await Task.sleep(for: .milliseconds(300))
+        }
         hosting.layoutSubtreeIfNeeded()
         let image = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2,
@@ -70,11 +74,23 @@ struct DevicesViewRenderTests {
     }
 }
 
+/// What is on screen, and what happens while it is.
+@MainActor
+private struct PageScene {
+    let view: AnyView
+    var whileShown: (@MainActor () async throws -> Void)?
+
+    init(_ view: some View, whileShown: (@MainActor () async throws -> Void)? = nil) {
+        self.view = AnyView(view)
+        self.whileShown = whileShown
+    }
+}
+
 enum DevicesPageState: CaseIterable, Sendable {
     case noDevices, devices, activity, problems, locked, enterCode, showCode, codeEnded, compareNumbers, mainWindow
 
     @MainActor
-    fileprivate func makeView() async throws -> AnyView {
+    fileprivate func makeScene() async throws -> PageScene {
         // Three hours ago, so that there is something to tell.
         let clock = ManualClock(Date().addingTimeInterval(-3 * 60 * 60))
         let keys = TestPairKeyStorage()
@@ -110,24 +126,24 @@ enum DevicesPageState: CaseIterable, Sendable {
             let found = [("Pixel 9", "192.168.1.31"), ("Desk PC", "192.168.1.20")]
                 .map { Peer(id: UUID(), name: $0.0, host: $0.1, port: 51_888) }
             model.sweepSubnet = { found }
-            return AnyView(DevicesView(model: model, isAddingDevice: true))
+            return PageScene(DevicesView(model: model, isAddingDevice: true))
         case .showCode:
             model.showPairingCode()
-            return AnyView(DevicesView(model: model, isAddingDevice: true))
+            return PageScene(DevicesView(model: model, isAddingDevice: true))
         case .codeEnded:
             model.showPairingCode()
-            // While the page shows it.
-            return AnyView(DevicesView(model: model, isAddingDevice: true)
-                .task { try? await receivePairing(from: "Pixel 9", in: model, isGenuine: false) })
+            return PageScene(DevicesView(model: model, isAddingDevice: true)) {
+                try await receivePairing(from: "Pixel 9", in: model, isGenuine: false)
+            }
         case .compareNumbers:
             try await receivePairing(from: "Pixel 9", in: model)
-            return AnyView(DevicesView(model: model, isAddingDevice: true))
+            return PageScene(DevicesView(model: model, isAddingDevice: true))
         case .mainWindow:
             _ = try await exchange(with: model, clock)
             model.refresh()
-            return AnyView(ClipboardRootView(model: model).frame(width: 720, height: 520))
+            return PageScene(ClipboardRootView(model: model).frame(width: 720, height: 520))
         }
-        return AnyView(DevicesView(model: model))
+        return PageScene(DevicesView(model: model))
     }
 
     /// A phone that is connected, and a PC that went away an hour after it sent something.

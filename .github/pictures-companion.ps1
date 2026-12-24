@@ -12,7 +12,7 @@ Start-Sleep 3
 Shot 'Companion1'
 List $app
 # Flutter does not show its buttons to other programs. The window always opens at 10, 10.
-foreach ($place in @(315, 78), @(220, 453), @(308, 138)) {
+foreach ($place in @(315, 78), @(220, 429), @(308, 138)) {
   Click-At $place[0] $place[1]
   Start-Sleep 5
   $count++
