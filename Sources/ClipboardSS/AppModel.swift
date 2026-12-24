@@ -806,6 +806,8 @@ final class AppModel: ObservableObject {
             defer { joinInProgress = false }
             do {
                 try await pairingCoordinator.startPairing(with: peer, code: code)
+            } catch PairingError.cancelled {
+                // The user cancelled here; nothing to report.
             } catch {
                 lastError = Self.joinErrorMessage(error)
             }

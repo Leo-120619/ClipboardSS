@@ -236,6 +236,42 @@ void main() {
     expect(find.text('Studio PC'), findsOneWidget);
   });
 
+  testWidgets('going back ends a pairing that is still connecting', (
+    tester,
+  ) async {
+    final state = await start(tester, paired: false);
+    final other = (await tester.runAsync(
+      () => startAppState(lan, host: macHost),
+    ))!;
+    addTearDown(other.dispose);
+    final code = other.startHosting();
+    lan.unansweredPath = '/v1/pair/reveal';
+
+    await openDevices(tester, state);
+    await tester.tap(find.text('Add a device'));
+    await settle(tester);
+    state.sweptPeers = [
+      Peer(
+        id: other.identity.id,
+        name: 'Studio PC',
+        host: macHost,
+        port: 51888,
+      ),
+    ];
+    await tester.enterText(find.byType(TextField), code);
+    await settle(tester);
+    await tester.tap(find.text('Pair'));
+    await settle(tester);
+    expect(find.text('Connecting…'), findsOneWidget);
+    expect(other.hostComparison, isNotNull);
+
+    await tester.tap(find.byTooltip('Back'));
+    await settle(tester);
+    expect(state.joinInProgress, isFalse);
+    expect(state.lastError, isNull);
+    expect(other.hostComparison, isNull);
+  });
+
   testWidgets('a code is only valid while its page is open', (tester) async {
     final state = await start(tester, paired: false);
     await openDevices(tester, state);

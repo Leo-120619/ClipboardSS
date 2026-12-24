@@ -827,6 +827,8 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       await pairingCoordinator.startPairing(peer, normalizedCode);
+    } on PairingCancelledException {
+      // The user cancelled here; nothing to report.
     } catch (e) {
       lastError = joinErrorMessage(e);
     } finally {

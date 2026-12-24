@@ -311,6 +311,7 @@ public partial class DevicesWindow : Wpf.Ui.Controls.FluentWindow
     private void PairingRole_OnClick(object sender, RoutedEventArgs args)
     {
         _model.ClearError();
+        _model.CancelJoin();
         if (ShowCodeChoice.IsChecked == true) _model.ShowPairingCode();
         else _model.StopHostingCode();
         RefreshPairing();

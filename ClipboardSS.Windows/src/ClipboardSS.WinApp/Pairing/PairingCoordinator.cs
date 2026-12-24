@@ -27,7 +27,7 @@ public sealed class PairingNotAcceptedException(int statusCode)
     public int StatusCode { get; } = statusCode;
 }
 
-/// <summary>This device's user cancelled while the confirm was in flight; nothing was stored.</summary>
+/// <summary>This device's user cancelled; nothing was stored.</summary>
 public sealed class PairingCancelledException() : OperationCanceledException("Pairing was cancelled on this device.");
 
 /// <summary>The other device's user did not confirm the number within 60 s (408).</summary>
@@ -73,13 +73,12 @@ public sealed class PairingCoordinator(
     /// <summary>Bumped whenever hosting ends or restarts, so work done outside the lock can tell whether its state is current.</summary>
     private int _generation;
 
-    // Initiator state, guarded by _gate: the one device the user chose.
+    // Initiator state, guarded by _gate: the pairing with the one device the user chose.
     private PendingJoin? _pendingJoin;
     private PairingComparison? _joinComparison;
 
     public DeviceIdentity Identity { get; } = identity;
     public PairedDeviceStore PairedStore { get; } = pairedStore;
-    public bool IsPairing { get; private set; }
     /// <summary>A device was paired and stored, in either role. Raised on any thread.</summary>
     public event Action<PairedDevice>? DevicePaired;
 
@@ -391,7 +390,9 @@ public sealed class PairingCoordinator(
         if (peer.Id == Identity.Id) throw new PairingWrongDeviceException();
 
         _ = CancelPairingAsync();
-        IsPairing = true;
+        var join = new PendingJoin(peer);
+        lock (_gate) _pendingJoin = join;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, join.Cancellation.Token);
         try
         {
             var session = new PairingSession();
@@ -403,7 +404,7 @@ public sealed class PairingCoordinator(
                     Identity.Id,
                     Identity.Name,
                     Convert.ToBase64String(PairingSession.Commitment(session.EphemeralPublicKey, salt))),
-                cancellationToken);
+                linked.Token);
             if (start.StatusCode != 200) throw new PairingNotAcceptedException(start.StatusCode);
             var response = JsonSerializer.Deserialize<PairStartResponse>(start.Body, WireJson.Options)
                 ?? throw new JsonException("Pairing endpoint /v1/pair/start returned an empty body.");
@@ -419,22 +420,28 @@ public sealed class PairingCoordinator(
                     Identity.Id,
                     Convert.ToBase64String(session.EphemeralPublicKey),
                     Convert.ToBase64String(salt)),
-                cancellationToken);
+                linked.Token);
             if (reveal.StatusCode != 200) throw new PairingNotAcceptedException(reveal.StatusCode);
 
             var result = session.CompletePairing(Convert.FromBase64String(response.EphemeralPublicKey), true, code);
             var comparison = new PairingComparison(targetName, result.ConfirmCode);
             lock (_gate)
             {
-                _pendingJoin = new PendingJoin(peer, response.DeviceId, targetName, result.PairKey, new CancellationTokenSource());
+                if (!ReferenceEquals(_pendingJoin, join)) throw new PairingCancelledException();
+                join.Target = (targetName, result.PairKey);
                 _joinComparison = comparison;
             }
             RaiseHostingChanged();
             return comparison;
         }
-        finally
+        catch (Exception)
         {
-            IsPairing = false;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_pendingJoin, join)) _pendingJoin = null;
+            }
+            if (join.Cancellation.IsCancellationRequested) throw new PairingCancelledException();
+            throw;
         }
     }
 
@@ -445,16 +452,21 @@ public sealed class PairingCoordinator(
     public async Task ConfirmPairingAsync(CancellationToken cancellationToken = default)
     {
         PendingJoin join;
+        string targetName;
+        byte[] pairKey;
         lock (_gate)
         {
-            join = _pendingJoin ?? throw new InvalidOperationException("No pairing is waiting for confirmation.");
+            if (_pendingJoin is not { Target: { } target } pending)
+                throw new InvalidOperationException("No pairing is waiting for confirmation.");
+            join = pending;
+            (targetName, pairKey) = target;
             _joinComparison = _joinComparison is null ? null : _joinComparison with { LocalConfirmed = true };
         }
         RaiseHostingChanged();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, join.Cancellation.Token);
         try
         {
-            var proof = PairingSession.GenerateConfirmationProof(join.PairKey, Identity.Id, join.TargetId);
+            var proof = PairingSession.GenerateConfirmationProof(pairKey, Identity.Id, join.Peer.Id);
             HttpResponse response;
             try
             {
@@ -477,8 +489,8 @@ public sealed class PairingCoordinator(
             switch (response.StatusCode)
             {
                 case 200:
-                    var device = new PairedDevice(join.TargetId, join.TargetName, join.Peer.Host);
-                    PairedStore.AddDevice(device, join.PairKey);
+                    var device = new PairedDevice(join.Peer.Id, targetName, join.Peer.Host);
+                    PairedStore.AddDevice(device, pairKey);
                     DevicePaired?.Invoke(device);
                     break;
                 case 409:
@@ -504,23 +516,22 @@ public sealed class PairingCoordinator(
     }
 
     /// <summary>
-    /// This device's user cancelled (or the numbers differ). Nothing is stored, even if a confirm
-    /// is in flight (it is aborted), and the target is told with a confirm carrying an invalid
-    /// proof, which it answers 401 after ending its code and comparison.
+    /// This device's user cancelled (or the numbers differ). Nothing is stored, a request under way is
+    /// aborted, and the target is told with a confirm carrying an invalid proof, which it answers 401
+    /// after ending its code and comparison.
     /// </summary>
     public async Task CancelPairingAsync()
     {
         PendingJoin? join;
         lock (_gate)
         {
-            if (_pendingJoin is null && _joinComparison is null) return;
             join = _pendingJoin;
             _pendingJoin = null;
             _joinComparison = null;
         }
-        join?.Cancellation.Cancel();
-        RaiseHostingChanged();
         if (join is null) return;
+        join.Cancellation.Cancel();
+        RaiseHostingChanged();
         try
         {
             await PostAsync(
@@ -619,6 +630,13 @@ public sealed class PairingCoordinator(
         public TaskCompletionSource<HostDecision> Decision { get; } = decision;
     }
 
-    /// <param name="Cancellation">Cancelled by <see cref="CancelPairingAsync"/> to abort an in-flight confirm.</param>
-    private sealed record PendingJoin(Peer Peer, Guid TargetId, string TargetName, byte[] PairKey, CancellationTokenSource Cancellation);
+    /// <summary>A pairing this device started.</summary>
+    private sealed class PendingJoin(Peer peer)
+    {
+        public Peer Peer { get; } = peer;
+        /// <summary>What confirming needs; null while still connecting.</summary>
+        public (string Name, byte[] PairKey)? Target { get; set; }
+        /// <summary>Cancelled by <see cref="CancelPairingAsync"/> to abort the request under way.</summary>
+        public CancellationTokenSource Cancellation { get; } = new();
+    }
 }

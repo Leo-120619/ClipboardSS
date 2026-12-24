@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:clipboard_companion/core/clip_server.dart';
@@ -148,6 +149,10 @@ class _Loopback {
   final List<Uri> requests = [];
   late final MockClient client;
 
+  /// The target's answer to this gets lost.
+  String? unansweredPath;
+  final isWaiting = Completer<void>();
+
   _Loopback(_Harness target) {
     final handler = ClipServer(
       identity: target.coordinator.identity,
@@ -165,6 +170,10 @@ class _Loopback {
           headers: request.headers,
         ),
       );
+      if (request.url.path == unansweredPath) {
+        isWaiting.complete();
+        await Completer<void>().future;
+      }
       return http.Response(
         await response.readAsString(),
         response.statusCode,
@@ -429,6 +438,31 @@ void main() {
     expect(target.coordinator.hostComparison, isNull);
     expect(initiator.coordinator.joinComparison, isNull);
   });
+
+  for (final slowPath in ['/v1/pair/start', '/v1/pair/reveal']) {
+    test(
+      'cancellingWhileConnectingEndsThePairingOnBothSides $slowPath',
+      () async {
+        final (target, initiator, loopback) = await _pair();
+        loopback.unansweredPath = slowPath;
+        final code = target.coordinator.startHosting();
+
+        final starting = expectLater(
+          initiator.coordinator
+              .startPairing(_targetPeer, code)
+              .timeout(const Duration(seconds: 5)),
+          throwsA(isA<PairingCancelledException>()),
+        );
+        await loopback.isWaiting.future;
+        await initiator.coordinator.cancelPairing();
+
+        await starting;
+        expect(initiator.coordinator.joinComparison, isNull);
+        expect(target.coordinator.hostCode, isNull);
+        expect(target.coordinator.hostComparison, isNull);
+      },
+    );
+  }
 
   test('targetConfirmsFirstThenInitiatorConfirms', () async {
     final (target, initiator, _) = await _pair();

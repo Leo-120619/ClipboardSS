@@ -36,12 +36,14 @@ struct AddDeviceView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear { model.scanForDevices() }
         .onDisappear {
-            // A code nobody can see any more must not keep working. A pairing that is already
-            // being compared goes on.
+            // A code nobody can see any more must not keep working, and nobody waits any more for a
+            // device that has not answered yet. A pairing that is already being compared goes on.
             if coordinator.hostComparison == nil { model.stopHostingCode() }
+            if coordinator.joinComparison == nil { model.cancelJoin() }
         }
         .onChange(of: showsCode) { _, shows in
             model.lastError = nil
+            model.cancelJoin()
             if shows { model.showPairingCode() } else { model.stopHostingCode() }
         }
     }

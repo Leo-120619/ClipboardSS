@@ -54,10 +54,9 @@ public enum SafeName {
                 if !isHidden(scalar) { leaf.append(scalar) }
             }
         }
-        let cleaned = String(leaf)
+        let cleaned = shorten(String(leaf))
         let isBlank = cleaned.unicodeScalars.allSatisfy { $0.properties.isWhitespace }
-        if isBlank || cleaned == "." || cleaned == ".." { return unnamedFile }
-        return shorten(cleaned)
+        return isBlank || cleaned == "." || cleaned == ".." ? unnamedFile : cleaned
     }
 
     /// Cuts the name before its extension until it fits `maxFileBytes`.

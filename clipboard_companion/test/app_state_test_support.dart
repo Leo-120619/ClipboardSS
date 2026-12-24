@@ -24,6 +24,9 @@ class FakeLan {
   /// `METHOD path` of every request delivered to each host.
   final Map<String, List<String>> requests = {};
 
+  /// The answers to requests for this path get lost.
+  String? unansweredPath;
+
   /// The handler runs in the zone it was attached in, so that what an app sends
   /// while answering comes from its own address.
   void attach(String host, shelf.Handler handler) =>
@@ -53,6 +56,7 @@ class FakeLan {
         ),
       ),
     );
+    if (request.url.path == unansweredPath) await Completer<void>().future;
     return http.Response.bytes(
       await response.read().expand((chunk) => chunk).toList(),
       response.statusCode,

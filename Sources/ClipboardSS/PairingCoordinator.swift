@@ -85,15 +85,16 @@ public final class PairingCoordinator: ObservableObject {
     @Published public private(set) var hostCode: String?
     /// The number to compare while this device is the target.
     @Published public private(set) var hostComparison: PairingComparison?
-    @Published public var isPairing: Bool = false
 
-    // Initiator state: the one device the user chose, waiting for the user to compare numbers.
-    private struct PendingJoin {
-        let id = UUID()
+    /// A pairing this device started, with the one device the user chose.
+    private final class PendingJoin {
         let peer: Peer
-        let targetId: UUID
-        let targetName: String
-        let pairKey: SymmetricKey
+        /// What confirming needs; nil while still connecting.
+        var target: (name: String, pairKey: SymmetricKey)?
+        /// Cancelled with the pairing.
+        var request: Task<HTTPResponse, Error>?
+
+        init(peer: Peer) { self.peer = peer }
     }
     private var pendingJoin: PendingJoin?
     /// The number to compare while this device is the initiator.
@@ -400,9 +401,17 @@ public final class PairingCoordinator: ObservableObject {
         logToFile("PairingCoordinator: startPairing with peer \(peer.name) (\(peer.id.uuidString)) host=\(peer.host) port=\(peer.port)")
         cancelPairing()
         guard peer.id != identity.id else { throw PairingError.wrongDevice }
-        isPairing = true
-        defer { isPairing = false }
+        let join = PendingJoin(peer: peer)
+        pendingJoin = join
+        do {
+            return try await connect(join, code: code)
+        } catch {
+            if pendingJoin === join { pendingJoin = nil }
+            throw error
+        }
+    }
 
+    private func connect(_ join: PendingJoin, code: String) async throws -> PairingComparison {
         let session = PairingSession()
         let salt = PairingSession.randomSalt()
 
@@ -414,7 +423,7 @@ public final class PairingCoordinator: ObservableObject {
                 commitment: PairingSession.commitment(publicKey: session.ephemeralPublicKey, salt: salt).base64EncodedString()
             ),
             path: "/v1/pair/start",
-            to: peer
+            for: join
         )
         guard startResponse.statusCode == 200 else {
             logToFile("PairingCoordinator: /v1/pair/start returned status \(startResponse.statusCode)")
@@ -424,7 +433,7 @@ public final class PairingCoordinator: ObservableObject {
         let target = try JSONDecoder().decode(PairStartResp.self, from: startResponse.body)
         // The answer names the device the key is stored under. If it is not the one the user chose,
         // going on could replace another device's pairing.
-        guard target.deviceId == peer.id else {
+        guard target.deviceId == join.peer.id else {
             logToFile("PairingCoordinator: /v1/pair/start was answered by another device")
             throw PairingError.wrongDevice
         }
@@ -441,7 +450,7 @@ public final class PairingCoordinator: ObservableObject {
                 salt: salt.base64EncodedString()
             ),
             path: "/v1/pair/reveal",
-            to: peer
+            for: join
         )
         guard revealResponse.statusCode == 200 else {
             logToFile("PairingCoordinator: /v1/pair/reveal returned status \(revealResponse.statusCode)")
@@ -453,7 +462,7 @@ public final class PairingCoordinator: ObservableObject {
             isInitiator: true,
             code: code
         )
-        pendingJoin = PendingJoin(peer: peer, targetId: target.deviceId, targetName: targetName, pairKey: pairKey)
+        join.target = (targetName, pairKey)
         let comparison = PairingComparison(deviceName: targetName, confirmCode: confirmCode, localConfirmed: false)
         joinComparison = comparison
         return comparison
@@ -462,59 +471,73 @@ public final class PairingCoordinator: ObservableObject {
     /// This device's user confirmed the number: sends the proof and, once the other
     /// device's user confirmed too (200), stores the pairing.
     public func confirmPairing() async throws {
-        guard let join = pendingJoin else { throw PairingError.noPendingPairing }
+        guard let join = pendingJoin, let target = join.target else { throw PairingError.noPendingPairing }
         joinComparison?.localConfirmed = true
         defer {
-            if pendingJoin?.id == join.id {
+            if pendingJoin === join {
                 pendingJoin = nil
                 joinComparison = nil
             }
         }
 
-        let proof = PairingSession.generateConfirmationProof(pairKey: join.pairKey, initiatorId: identity.id, targetId: join.targetId)
+        let peer = join.peer
+        let proof = PairingSession.generateConfirmationProof(pairKey: target.pairKey, initiatorId: identity.id, targetId: peer.id)
         struct PairConfirmReq: Encodable { let deviceId: UUID; let proof: String }
         let response = try await post(
             PairConfirmReq(deviceId: identity.id, proof: proof.base64EncodedString()),
             path: "/v1/pair/confirm",
-            to: join.peer,
+            for: join,
             timeout: Self.confirmRequestTimeout
         )
         logToFile("PairingCoordinator: /v1/pair/confirm HTTP Status: \(response.statusCode)")
-
-        // The user cancelled while waiting: store nothing, whatever the answer.
-        guard pendingJoin?.id == join.id else { throw PairingError.cancelled }
 
         switch response.statusCode {
         case 200:
             do {
                 try await pairedStore.addDevice(
-                    PairedDevice(id: join.targetId, name: join.targetName, host: join.peer.isUnresolved ? nil : join.peer.host),
-                    key: join.pairKey
+                    PairedDevice(id: peer.id, name: target.name, host: peer.isUnresolved ? nil : peer.host),
+                    key: target.pairKey
                 )
             } catch {
                 logToFile("PairingCoordinator: Could not save the pairing: \(error)")
                 throw PairingError.notSaved
             }
-            onDevicePaired?(join.targetId)
+            onDevicePaired?(peer.id)
         case 409: throw PairingError.alreadyPaired
         case 408: throw PairingError.timedOut
         default: throw PairingError.rejected
         }
     }
 
-    /// This device's user cancelled (or the numbers differ). Nothing is stored, even if a
-    /// confirm is in flight, and the target is told with a confirm carrying an invalid proof,
-    /// which it answers 401 after ending its code and comparison.
+    /// This device's user cancelled (or the numbers differ). Nothing is stored, a request under
+    /// way is aborted, and the target is told with a confirm carrying an invalid proof, which it
+    /// answers 401 after ending its code and comparison.
     @discardableResult
     public func cancelPairing() -> Task<Void, Never>? {
-        joinComparison = nil
         guard let join = pendingJoin else { return nil }
         pendingJoin = nil
+        joinComparison = nil
+        join.request?.cancel()
         struct PairConfirmReq: Encodable { let deviceId: UUID; let proof: String }
         let notice = PairConfirmReq(deviceId: identity.id, proof: Data(count: 32).base64EncodedString())
         return Task {
             _ = try? await post(notice, path: "/v1/pair/confirm", to: join.peer)
         }
+    }
+
+    /// Posts for a pairing this device started. Once the user cancelled it, no answer counts any more.
+    private func post<Body: Encodable & Sendable>(
+        _ body: Body,
+        path: String,
+        for join: PendingJoin,
+        timeout: TimeInterval = PeerTransportDefaults.requestTimeout
+    ) async throws -> HTTPResponse {
+        let peer = join.peer
+        let request = Task { try await post(body, path: path, to: peer, timeout: timeout) }
+        join.request = request
+        let answer = await request.result
+        guard pendingJoin === join else { throw PairingError.cancelled }
+        return try answer.get()
     }
 
     private func post<Body: Encodable>(

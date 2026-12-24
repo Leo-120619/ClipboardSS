@@ -68,10 +68,11 @@ public static class SafeName
             else if (rune.Value is (>= 0x09 and <= 0x0D) or 0x85 or 0x2028 or 0x2029) leaf.Append(' ');
             else if (rune.Value is not ('<' or '>' or ':' or '"' or '|' or '?' or '*') && !IsHidden(rune)) leaf.Append(rune.ToString());
         }
-        var cleaned = leaf.ToString().TrimEnd('.', ' ');
+        // Once more after shortening, which can cut the name right behind a dot.
+        var cleaned = Shorten(leaf.ToString().TrimEnd('.', ' ')).TrimEnd('.', ' ');
         if (string.IsNullOrWhiteSpace(cleaned)) return UnnamedFile;
         var stem = cleaned.Split('.', 2)[0].TrimEnd(' ');
-        return Shorten(ReservedWindowsNames.Contains(stem) ? "_" + cleaned : cleaned);
+        return ReservedWindowsNames.Contains(stem) ? "_" + cleaned : cleaned;
     }
 
     /// <summary>Cuts the name before its extension until it fits <see cref="MaxFileBytes"/>.</summary>

@@ -68,6 +68,16 @@ void main() {
     expect(SafeName.file('???', windows: true), 'file');
   });
 
+  test('a name is still safe after it was cut', () {
+    // Windows drops a dot at the end when it creates the file, but not when it
+    // marks it as downloaded.
+    final program = '${'a' * 235}.exe';
+    expect(SafeName.file('$program.${'b' * 100}', windows: true), program);
+    expect(SafeName.file('CON${' ' * 300}x', windows: true), '_CON');
+    expect(SafeName.file('${' ' * 300}x', windows: true), 'file');
+    expect(SafeName.file('${' ' * 300}x', windows: false), 'file');
+  });
+
   test('an unpaired surrogate is dropped', () {
     expect(SafeName.device(jsonDecode(r'"Pho\ud800ne"') as String), 'Phone');
   });

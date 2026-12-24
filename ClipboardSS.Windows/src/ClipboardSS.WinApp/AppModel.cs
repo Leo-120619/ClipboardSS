@@ -249,6 +249,11 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
             await PairingCoordinator.StartPairingAsync(peer, code, cancellationToken);
             return true;
         }
+        catch (PairingCancelledException)
+        {
+            // The user cancelled here; nothing to report.
+            return false;
+        }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             LastError = PairingCoordinator.JoinErrorMessage(exception);

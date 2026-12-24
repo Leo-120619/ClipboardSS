@@ -166,19 +166,19 @@ public sealed class DeviceLinkTracker
     public int BeginCheck() => ++_checks;
 
     /// <summary>
-    /// Records whether a device answered the check numbered <paramref name="check"/>. A result older than
-    /// the one already known is ignored: checks overlap, and a slow one must not undo a newer one. With
-    /// <paramref name="definite"/>, one miss is enough.
+    /// Records whether a device answered the check numbered <paramref name="check"/>. A miss older than what
+    /// is already known is ignored: checks overlap, and a slow one must not undo a newer one. An answer always
+    /// counts, since a slow check looks in more places. With <paramref name="definite"/>, one miss is enough.
     /// </summary>
     public void NoteCheck(Guid deviceId, int check, bool answered, DateTimeOffset now, bool definite = false)
     {
         var known = _outbound.TryGetValue(deviceId, out var last) ? last : (Outbound?)null;
-        if (known?.Check > check) return;
         if (answered)
         {
-            _outbound[deviceId] = new(check, known?.ReachableSince ?? now);
+            _outbound[deviceId] = new(Math.Max(check, known?.Check ?? 0), known?.ReachableSince ?? now);
             return;
         }
+        if (known?.Check > check) return;
         var misses = (known?.Misses ?? 0) + 1;
         var stillReachable = !definite && misses < MissesBeforeUnreachable;
         _outbound[deviceId] = new(check, stillReachable ? known?.ReachableSince : null, misses, known?.MissingSince ?? now);

@@ -53,16 +53,27 @@ abstract final class SafeName {
     }
     var cleaned = String.fromCharCodes(leaf);
     if (windows ?? Platform.isWindows) {
-      cleaned = cleaned
-          .replaceAll(RegExp(r'[<>:"|?*]'), '')
-          .replaceFirst(RegExp(r'[. ]+$'), '');
+      cleaned = _trimEnd(cleaned.replaceAll(RegExp(r'[<>:"|?*]'), ''));
+      // Once more after shortening, which can cut the name right behind a dot.
+      cleaned = _trimEnd(_shorten(cleaned));
       final stem = cleaned.split('.').first.trimRight().toUpperCase();
       if (_reservedWindowsName.hasMatch(stem)) cleaned = '_$cleaned';
+    } else {
+      cleaned = _shorten(cleaned);
     }
     if (cleaned.trim().isEmpty || cleaned == '.' || cleaned == '..') {
       return unnamedFile;
     }
-    return _shorten(cleaned);
+    return cleaned;
+  }
+
+  /// [name] without the dots and spaces at its end, which Windows drops.
+  static String _trimEnd(String name) {
+    var end = name.length;
+    while (end > 0 && (name[end - 1] == '.' || name[end - 1] == ' ')) {
+      end--;
+    }
+    return name.substring(0, end);
   }
 
   static final _reservedWindowsName = RegExp(

@@ -171,9 +171,10 @@ class DeviceLinkTracker {
   /// Numbers a check that is about to start, for [noteCheck].
   int beginCheck() => ++_checks;
 
-  /// Records whether [deviceId] answered the check numbered [check]. A result
-  /// older than the one already known is ignored: checks overlap, and a slow one
-  /// must not undo a newer one. With [definite], one miss is enough.
+  /// Records whether [deviceId] answered the check numbered [check]. A miss older
+  /// than what is already known is ignored: checks overlap, and a slow one must not
+  /// undo a newer one. An answer always counts, since a slow check looks in more
+  /// places. With [definite], one miss is enough.
   void noteCheck(
     String deviceId, {
     required int check,
@@ -183,14 +184,15 @@ class DeviceLinkTracker {
   }) {
     final id = canonicalDeviceId(deviceId);
     final known = _outbound[id];
-    if (known != null && known.check > check) return;
+    final isOlder = known != null && known.check > check;
     if (answered) {
       _outbound[id] = _Outbound(
-        check,
+        isOlder ? known.check : check,
         reachableSince: known?.reachableSince ?? now,
       );
       return;
     }
+    if (isOlder) return;
     final misses = (known?.misses ?? 0) + 1;
     final stillReachable = !definite && misses < missesBeforeUnreachable;
     _outbound[id] = _Outbound(

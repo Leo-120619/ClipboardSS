@@ -60,6 +60,16 @@ public sealed class SafeNameTests
     }
 
     [Fact]
+    public void ANameIsStillSafeAfterItWasCut()
+    {
+        // Windows drops a dot at the end when it creates the file, but not when it marks it as downloaded.
+        var program = new string('a', 235) + ".exe";
+        Assert.Equal(program, SafeName.File(program + "." + new string('b', 100)));
+        Assert.Equal("_CON", SafeName.File("CON" + new string(' ', 300) + "x"));
+        Assert.Equal("file", SafeName.File(new string(' ', 300) + "x"));
+    }
+
+    [Fact]
     public void PeersAndPairedDevicesAlwaysHoldACleanName()
     {
         const string raw = "Phone\n\u202Eevil";

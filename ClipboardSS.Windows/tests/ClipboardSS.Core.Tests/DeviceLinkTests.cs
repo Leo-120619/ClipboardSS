@@ -149,6 +149,18 @@ public sealed class DeviceLinkTests
     }
 
     [Fact]
+    public void ASlowCheckThatFindsTheDeviceCounts()
+    {
+        var slow = _tracker.BeginCheck();
+        var next = _tracker.BeginCheck();
+        Check(1, answered: false, definite: true);
+        _tracker.NoteCheck(Id, slow, answered: true, At(2));
+        Assert.True(_tracker.IsReachable(Id));
+        _tracker.NoteCheck(Id, next, answered: false, At(3), definite: true);
+        Assert.True(_tracker.IsReachable(Id));
+    }
+
+    [Fact]
     public void KnowsSinceWhenBothDirectionsWork()
     {
         Check(0, answered: true);

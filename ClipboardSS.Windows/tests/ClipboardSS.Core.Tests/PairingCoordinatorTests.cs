@@ -233,6 +233,25 @@ public sealed class PairingCoordinatorTests : IDisposable
         Assert.Null(initiator.JoinComparison);
     }
 
+    [Theory]
+    [InlineData("/v1/pair/start")]
+    [InlineData("/v1/pair/reveal")]
+    public async Task CancellingWhileConnectingEndsThePairingOnBothSides(string slowPath)
+    {
+        var (initiator, _, loopback) = NewInitiator();
+        loopback.UnansweredPath = slowPath;
+        var code = _coordinator.StartHosting();
+
+        var starting = initiator.StartPairingAsync(TargetPeer, code, Token);
+        await loopback.IsWaiting.Task.WaitAsync(Token);
+        await initiator.CancelPairingAsync();
+
+        await Assert.ThrowsAsync<PairingCancelledException>(() => starting.WaitAsync(TimeSpan.FromSeconds(5), Token));
+        Assert.Null(initiator.JoinComparison);
+        Assert.Null(_coordinator.HostCode);
+        Assert.Null(_coordinator.HostComparison);
+    }
+
     [Fact]
     public async Task TargetConfirmsFirstThenInitiatorConfirms()
     {
@@ -449,12 +468,20 @@ public sealed class PairingCoordinatorTests : IDisposable
     private sealed class LoopbackPeerTransport(ClipServerRouter router) : IPeerTransport
     {
         public List<(string Host, string Path, TimeSpan? Timeout)> Requests { get; } = [];
+        /// <summary>The target's answer to this gets lost.</summary>
+        public string? UnansweredPath { get; set; }
+        public TaskCompletionSource IsWaiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async Task<byte[]> SendAsync(byte[] data, Peer peer, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
         {
             var request = HttpCodec.ParseRequest(data);
             lock (Requests) Requests.Add((peer.Host, request.Path, timeout));
             var response = await router.RouteAsync(request, "10.0.0.9", cancellationToken);
+            if (request.Path == UnansweredPath)
+            {
+                IsWaiting.SetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
             return HttpCodec.EncodeResponse(response);
         }
     }

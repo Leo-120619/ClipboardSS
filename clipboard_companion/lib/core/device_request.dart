@@ -8,8 +8,9 @@ import 'package:http/http.dart' as http;
 const int maxAnswerBytes = 64 * 1024;
 
 /// Sends a request to another device and returns its answer. Hangs up after
-/// [timeout], or once the answer is longer than [maxAnswerBytes]: `timeout()` on
-/// the client's own methods would go on receiving it.
+/// [timeout], when [cancelled] fails, or once the answer is longer than
+/// [maxAnswerBytes]: `timeout()` on the client's own methods would go on
+/// receiving it.
 Future<http.Response> requestDevice(
   http.Client client,
   String method,
@@ -17,6 +18,7 @@ Future<http.Response> requestDevice(
   Map<String, String> headers = const {},
   Object body = '',
   required Duration timeout,
+  Future<Never>? cancelled,
 }) async {
   final done = Completer<void>();
   final request = http.AbortableRequest(method, url, abortTrigger: done.future)
@@ -42,7 +44,9 @@ Future<http.Response> requestDevice(
   }
 
   try {
-    return await exchange().timeout(timeout);
+    final answer = exchange();
+    return await (cancelled == null ? answer : Future.any([answer, cancelled]))
+        .timeout(timeout);
   } finally {
     done.complete();
   }

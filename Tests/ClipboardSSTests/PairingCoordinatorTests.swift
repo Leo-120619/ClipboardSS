@@ -246,6 +246,26 @@ struct PairingCoordinatorTests {
         #expect(initiator.coordinator.joinComparison == nil)
     }
 
+    @Test("cancelling while still connecting ends the pairing on both sides", arguments: ["/v1/pair/start", "/v1/pair/reveal"])
+    func cancelWhileConnecting(slowPath: String) async throws {
+        let target = try PairingHarness()
+        let transport = LoopbackPairingTransport(target: target.coordinator)
+        transport.unansweredPath = slowPath
+        let initiator = try PairingHarness(transport: transport)
+        let code = target.coordinator.startHosting()
+        let peer = Peer(id: target.identity.id, name: target.identity.name, host: "10.0.0.2", port: 51888)
+
+        let starting = Task { try await initiator.coordinator.startPairing(with: peer, code: code) }
+        for _ in 0..<500 where !transport.isWaiting { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(transport.isWaiting)
+        await initiator.coordinator.cancelPairing()?.value
+
+        await #expect(throws: PairingError.cancelled) { try await starting.value }
+        #expect(initiator.coordinator.joinComparison == nil)
+        #expect(target.coordinator.hostCode == nil)
+        #expect(target.coordinator.hostComparison == nil)
+    }
+
     @Test("the target confirms first, then the initiator: both store the key")
     func targetConfirmsFirstThenInitiatorConfirms() async throws {
         let target = try PairingHarness()
@@ -463,6 +483,9 @@ private final class PairingHarness {
 private final class LoopbackPairingTransport: PeerTransport, @unchecked Sendable {
     let target: PairingCoordinator
     private(set) var requests: [(host: String, path: String, timeout: TimeInterval)] = []
+    /// The target's answer to this gets lost.
+    var unansweredPath: String?
+    private(set) var isWaiting = false
 
     init(target: PairingCoordinator) { self.target = target }
 
@@ -474,6 +497,11 @@ private final class LoopbackPairingTransport: PeerTransport, @unchecked Sendable
         let request = try HTTPCodec.parseRequest(data)
         requests.append((peer.host, request.path, timeout))
         let response = await target.respond(toPairRequest: request, remoteHost: "10.0.0.9")
+        if request.path == unansweredPath {
+            isWaiting = true
+            try await Task.sleep(for: .seconds(timeout))
+            throw URLError(.timedOut)
+        }
         return HTTPCodec.encodeResponse(response)
     }
 }

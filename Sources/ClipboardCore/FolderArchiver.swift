@@ -3,13 +3,20 @@ import Foundation
 /// Turns a folder into a single `.zip` so it can travel through the one-file transfer
 /// protocol; every receiver (Mac, Windows, phone) gets an ordinary zip file.
 public final class FolderArchiver: @unchecked Sendable {
-    /// Its `cancel()` may be called from any thread.
     private let coordinator = NSFileCoordinator()
+    private let lock = NSLock()
+    private var isCancelled = false
+    /// Writes the archive.
+    private var process: Process?
 
     public init() {}
 
-    /// Stops a running `zip`, which then throws.
+    /// Stops a running `zip`, which then throws. Can be called from any thread.
     public func cancel() {
+        lock.lock()
+        isCancelled = true
+        process?.terminate()
+        lock.unlock()
         coordinator.cancel()
     }
 
@@ -31,20 +38,37 @@ public final class FolderArchiver: @unchecked Sendable {
             counter += 1
         }
 
-        // Reading a folder "for uploading" makes the system write a temporary zip of it,
-        // which exists only for the duration of the block.
+        // An app with unsaved changes in the folder writes them first.
         var coordinationError: NSError?
-        var outcome: Result<URL, Error> = .failure(FolderArchiveError.archiveFailed)
-        coordinator.coordinate(readingItemAt: directory, options: .forUploading, error: &coordinationError) { archive in
-            do {
-                try files.moveItem(at: archive, to: destination)
-                outcome = .success(destination)
-            } catch {
-                outcome = .failure(error)
-            }
+        var outcome: Result<Void, Error> = .failure(FolderArchiveError.archiveFailed)
+        coordinator.coordinate(readingItemAt: directory, options: [], error: &coordinationError) { folder in
+            outcome = Result { try writeArchive(of: folder, to: destination) }
         }
         if let coordinationError { throw coordinationError }
-        return try outcome.get()
+        try outcome.get()
+        return destination
+    }
+
+    /// Reading the folder "for uploading" would also make a zip of it, but one that cannot be stopped.
+    private func writeArchive(of folder: URL, to archive: URL) throws {
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-c", "-k", "--norsrc", "--keepParent", folder.path, archive.path]
+        ditto.standardError = FileHandle.nullDevice
+        try start(ditto)
+        ditto.waitUntilExit()
+        guard ditto.terminationReason == .exit, ditto.terminationStatus == 0 else {
+            try? FileManager.default.removeItem(at: archive)
+            throw FolderArchiveError.archiveFailed
+        }
+    }
+
+    private func start(_ process: Process) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCancelled else { throw FolderArchiveError.archiveFailed }
+        try process.run()
+        self.process = process
     }
 }
 

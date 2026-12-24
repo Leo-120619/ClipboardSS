@@ -167,6 +167,22 @@ void main() {
       expect(tracker.isReachable(id), isTrue);
     });
 
+    test('a slow check that finds the device counts', () {
+      final slow = tracker.beginCheck();
+      final next = tracker.beginCheck();
+      check(1, answered: false, definite: true);
+      tracker.noteCheck(id, check: slow, answered: true, now: at(2));
+      expect(tracker.isReachable(id), isTrue);
+      tracker.noteCheck(
+        id,
+        check: next,
+        answered: false,
+        definite: true,
+        now: at(3),
+      );
+      expect(tracker.isReachable(id), isTrue);
+    });
+
     test('knows since when both directions work', () {
       check(0, answered: true);
       tracker.refresh(at(0));

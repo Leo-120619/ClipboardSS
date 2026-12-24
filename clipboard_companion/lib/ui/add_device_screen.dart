@@ -67,10 +67,14 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
   void dispose() {
     _countdown.cancel();
     _code.dispose();
-    // A code nobody can see any more must not keep working. A pairing that is
-    // already being compared goes on, on the Devices page.
+    // A code nobody can see any more must not keep working, and nobody waits any
+    // more for a device that has not answered yet. A pairing that is already being
+    // compared goes on, on the Devices page.
     if (_state.hostCode != null && _state.hostComparison == null) {
       scheduleMicrotask(_state.stopHosting);
+    }
+    if (_state.joinInProgress && _state.joinComparison == null) {
+      scheduleMicrotask(_state.cancelJoin);
     }
     super.dispose();
   }
@@ -145,6 +149,7 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
   void _setShowingCode(bool showing) {
     setState(() => _showingCode = showing);
     _state.dismissError();
+    _state.cancelJoin();
     showing ? _state.startHosting() : _state.stopHosting();
   }
 

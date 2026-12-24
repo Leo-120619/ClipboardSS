@@ -37,8 +37,16 @@ public final class NWPeerTransport: PeerTransport, @unchecked Sendable {
             throw URLError(.badURL)
         }
         let connection = NWConnection(to: ep, using: .tcp)
-        
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+
+        return try await withTaskCancellationHandler {
+            try await exchange(data, over: connection, timeout: timeout)
+        } onCancel: {
+            connection.cancel()
+        }
+    }
+
+    private func exchange(_ data: Data, over connection: NWConnection, timeout: TimeInterval) async throws -> Data {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             final class RequestState: @unchecked Sendable {
                 var hasResponded = false
                 let lock = NSLock()
@@ -148,6 +156,11 @@ public final class NWPeerTransport: PeerTransport, @unchecked Sendable {
                 }
             }
             connection.start(queue: .global())
+            // Cancelled before it was started, it does not say so.
+            if Task.isCancelled {
+                timeoutTask.cancel()
+                respond(.failure(URLError(.cancelled)))
+            }
         }
     }
 }

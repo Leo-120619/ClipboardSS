@@ -85,7 +85,7 @@ class PairingNotAcceptedException implements Exception {
   String toString() => 'PairingNotAcceptedException: $statusCode';
 }
 
-/// This device's user cancelled while the confirm was in flight; nothing was stored.
+/// This device's user cancelled; nothing was stored.
 class PairingCancelledException implements Exception {
   @override
   String toString() => 'PairingCancelledException';
@@ -443,11 +443,21 @@ class PairingCoordinator {
   Future<PairingComparison> startPairing(Peer peer, String code) async {
     unawaited(cancelPairing());
     if (peer.id == identity.id) throw PairingWrongDeviceException();
+    final join = _pendingJoin = _PendingJoin(peer);
+    try {
+      return await _connect(join, code);
+    } catch (_) {
+      if (identical(_pendingJoin, join)) _pendingJoin = null;
+      rethrow;
+    }
+  }
+
+  Future<PairingComparison> _connect(_PendingJoin join, String code) async {
     final session = PairingSession();
     await session.init();
     final salt = PairingSession.randomSalt();
 
-    final startResponse = await _post(peer, '/v1/pair/start', {
+    final startResponse = await _postFor(join, '/v1/pair/start', {
       'deviceId': identity.id,
       'deviceName': identity.name,
       'commitment': base64Encode(
@@ -462,11 +472,11 @@ class PairingCoordinator {
     final targetId = canonicalDeviceId(respJson['deviceId'] as String);
     // The answer names the device the key is stored under. If it is not the one
     // the user chose, going on could replace another device's pairing.
-    if (targetId != peer.id) throw PairingWrongDeviceException();
+    if (targetId != join.peer.id) throw PairingWrongDeviceException();
     final targetName = SafeName.device(respJson['deviceName'] as String);
     final targetPubKey = base64Decode(respJson['ephemeralPublicKey'] as String);
 
-    final revealResponse = await _post(peer, '/v1/pair/reveal', {
+    final revealResponse = await _postFor(join, '/v1/pair/reveal', {
       'deviceId': identity.id,
       'ephemeralPublicKey': base64Encode(session.ephemeralPublicKey),
       'salt': base64Encode(salt),
@@ -480,12 +490,8 @@ class PairingCoordinator {
       isInitiator: true,
       code: code,
     );
-    _pendingJoin = _PendingJoin(
-      peer: peer,
-      targetId: targetId,
-      targetName: targetName,
-      pairKey: result.pairKey,
-    );
+    if (!identical(_pendingJoin, join)) throw PairingCancelledException();
+    join.target = (name: targetName, pairKey: result.pairKey);
     final comparison = PairingComparison(
       deviceName: targetName,
       confirmCode: result.confirmCode,
@@ -499,18 +505,19 @@ class PairingCoordinator {
   /// other device's user confirmed too (200), stores the pairing.
   Future<void> confirmPairing() async {
     final join = _pendingJoin;
-    if (join == null) {
+    final target = join?.target;
+    if (join == null || target == null) {
       throw StateError('No pairing is waiting for confirmation');
     }
     _joinComparison = _joinComparison?.confirmedLocally();
     onHostingChanged?.call();
     try {
       final proof = await PairingSession.generateConfirmationProof(
-        join.pairKey,
+        target.pairKey,
         identity.id,
-        join.targetId,
+        join.peer.id,
       );
-      final response = await _post(join.peer, '/v1/pair/confirm', {
+      final response = await _postFor(join, '/v1/pair/confirm', {
         'deviceId': identity.id,
         'proof': base64Encode(proof),
       }, confirmRequestTimeout);
@@ -520,11 +527,11 @@ class PairingCoordinator {
       switch (response.statusCode) {
         case 200:
           final device = PairedDevice(
-            id: join.targetId,
-            name: join.targetName,
+            id: join.peer.id,
+            name: target.name,
             host: join.peer.host,
           );
-          await pairedStore.addDevice(device, join.pairKey);
+          await pairedStore.addDevice(device, target.pairKey);
           onPaired?.call(device);
         case 409:
           throw PairingAlreadyPairedException();
@@ -542,16 +549,16 @@ class PairingCoordinator {
     }
   }
 
-  /// This device's user cancelled (or the numbers differ). Nothing is stored,
-  /// even if a confirm is in flight, and the target is told with a confirm
-  /// carrying an invalid proof, which it answers 401 after ending its code.
+  /// This device's user cancelled (or the numbers differ). Nothing is stored, a
+  /// request under way is aborted, and the target is told with a confirm carrying
+  /// an invalid proof, which it answers 401 after ending its code and comparison.
   Future<void> cancelPairing() async {
     final join = _pendingJoin;
-    if (join == null && _joinComparison == null) return;
+    if (join == null) return;
     _pendingJoin = null;
     _joinComparison = null;
+    join.cancelled.completeError(PairingCancelledException());
     onHostingChanged?.call();
-    if (join == null) return;
     try {
       await _post(join.peer, '/v1/pair/confirm', {
         'deviceId': identity.id,
@@ -562,18 +569,28 @@ class PairingCoordinator {
     }
   }
 
+  /// Posts for [join], which ends the request when it is cancelled.
+  Future<http.Response> _postFor(
+    _PendingJoin join,
+    String path,
+    Map<String, dynamic> body,
+    Duration timeout,
+  ) => _post(join.peer, path, body, timeout, cancelled: join.cancelled.future);
+
   Future<http.Response> _post(
     Peer peer,
     String path,
     Map<String, dynamic> body,
-    Duration timeout,
-  ) => requestDevice(
+    Duration timeout, {
+    Future<Never>? cancelled,
+  }) => requestDevice(
     _client,
     'POST',
     Uri.parse('http://${peer.host}:${peer.port}$path'),
     headers: {'Content-Type': 'application/json'},
     body: jsonEncode(body),
     timeout: timeout,
+    cancelled: cancelled,
   );
 }
 
@@ -605,16 +622,18 @@ class _HeldConfirm {
   _HeldConfirm(this.initiatorId, this.completer, this.timeout);
 }
 
+/// A pairing this device started.
 class _PendingJoin {
   final Peer peer;
-  final String targetId;
-  final String targetName;
-  final SecretKey pairKey;
 
-  _PendingJoin({
-    required this.peer,
-    required this.targetId,
-    required this.targetName,
-    required this.pairKey,
-  });
+  /// What confirming needs; null while still connecting.
+  ({String name, SecretKey pairKey})? target;
+
+  /// Fails with [PairingCancelledException] when the user cancels.
+  final cancelled = Completer<Never>();
+
+  _PendingJoin(this.peer) {
+    // There may be no request under way that listens to it.
+    cancelled.future.ignore();
+  }
 }

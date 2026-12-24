@@ -51,6 +51,7 @@ struct SafeNameTests {
         let name = SafeName.file(String(repeating: "\u{E9}", count: 200) + ".pdf")
         #expect(name == String(repeating: "\u{E9}", count: 118) + ".pdf")
         #expect(name.utf8.count == 240)
+        #expect(SafeName.file(String(repeating: " ", count: 300) + "x") == "file")
         #expect(SafeName.file("a." + String(repeating: "b", count: 400)) == "a." + String(repeating: "b", count: 238))
     }
 

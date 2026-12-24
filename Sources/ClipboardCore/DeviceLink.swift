@@ -173,16 +173,16 @@ public struct DeviceLinkTracker: Sendable {
         return checks
     }
 
-    /// Records whether a device answered the check numbered `check`. A result older than the one
-    /// already known is ignored: checks overlap, and a slow one must not undo a newer one. With
-    /// `definite`, one miss is enough.
+    /// Records whether a device answered the check numbered `check`. A miss older than what is
+    /// already known is ignored: checks overlap, and a slow one must not undo a newer one. An answer
+    /// always counts, since a slow check looks in more places. With `definite`, one miss is enough.
     public mutating func noteCheck(_ id: UUID, check: Int, answered: Bool, now: Date, definite: Bool = false) {
         let known = outbound[id]
-        if let known, known.check > check { return }
         if answered {
-            outbound[id] = Outbound(check: check, reachableSince: known?.reachableSince ?? now)
+            outbound[id] = Outbound(check: max(check, known?.check ?? 0), reachableSince: known?.reachableSince ?? now)
             return
         }
+        if let known, known.check > check { return }
         let misses = (known?.misses ?? 0) + 1
         let stillReachable = !definite && misses < Self.missesBeforeUnreachable
         outbound[id] = Outbound(

@@ -147,6 +147,18 @@ struct DeviceLinkTests {
         #expect(tracker.isReachable(id))
     }
 
+    @Test("a slow check that finds the device counts")
+    func slowCheckFindsIt() {
+        var tracker = DeviceLinkTracker()
+        let slow = tracker.beginCheck()
+        let next = tracker.beginCheck()
+        check(&tracker, at: 1, answered: false, definite: true)
+        tracker.noteCheck(id, check: slow, answered: true, now: at(2))
+        #expect(tracker.isReachable(id))
+        tracker.noteCheck(id, check: next, answered: false, now: at(3), definite: true)
+        #expect(tracker.isReachable(id))
+    }
+
     @Test("knows since when both directions work")
     func connectedSince() {
         var tracker = DeviceLinkTracker()
