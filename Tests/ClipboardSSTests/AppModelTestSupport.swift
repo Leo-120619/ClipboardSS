@@ -170,3 +170,12 @@ struct TestPeerTransport: PeerTransport {
         Data()
     }
 }
+
+/// Always empty, and forgets what is written to it.
+final class NoPasteboard: PasteboardClient {
+    func currentChangeCount() -> Int { 0 }
+    func readSnapshot() -> ClipboardSnapshot { ClipboardSnapshot(text: nil, imageData: nil) }
+    func clearContents() {}
+    func writeText(_ text: String) {}
+    func writeImageData(_ data: Data) {}
+}

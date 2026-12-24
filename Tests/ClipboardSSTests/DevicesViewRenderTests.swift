@@ -206,11 +206,3 @@ private struct AcceptingTransport: PeerTransport {
         HTTPCodec.encodeResponse(HTTPResponse(statusCode: 200, headers: [:], body: Data(#"{"status":"ok"}"#.utf8)))
     }
 }
-
-private final class NoPasteboard: PasteboardClient {
-    func currentChangeCount() -> Int { 0 }
-    func readSnapshot() -> ClipboardSnapshot { ClipboardSnapshot(text: nil, imageData: nil) }
-    func clearContents() {}
-    func writeText(_ text: String) {}
-    func writeImageData(_ data: Data) {}
-}

@@ -11,11 +11,13 @@ struct PhotoEditorView: View {
     private let pixelsPerPoint: CGFloat
     @Environment(\.dismiss) private var dismiss
 
-    init(image: NSImage, model: AppModel) {
+    init(image: NSImage, model: AppModel, tool: EditorTool = .annotate, state: EditingState = EditingState()) {
         self.image = image
         self.model = model
         self.sourcePixels = Self.pixelImage(of: image)
         self.pixelsPerPoint = Self.pixelsPerPoint(of: image, source: sourcePixels)
+        _activeTool = State(initialValue: tool)
+        _currentState = State(initialValue: state)
     }
 
     // MARK: - Editor Tooling
@@ -103,11 +105,11 @@ struct PhotoEditorView: View {
         var paths: [DrawingPath] = []
     }
 
-    @State private var currentState = EditingState()
+    @State private var currentState: EditingState
     @State private var undoStack: [EditingState] = []
     @State private var redoStack: [EditingState] = []
     
-    @State private var activeTool: EditorTool = .annotate
+    @State private var activeTool: EditorTool
     @State private var selectedAspectRatio: AspectRatioPreset = .free
     
     // Brush settings
@@ -179,6 +181,14 @@ struct PhotoEditorView: View {
         let next = redoStack.removeLast()
         undoStack.append(currentState)
         currentState = next
+    }
+
+    /// Whether straightening `current` further is a new step to undo. One movement of the slider sets
+    /// many angles; together they are one step.
+    nonisolated static func startsNewStep(after last: EditingState?, straightening current: EditingState) -> Bool {
+        guard var last else { return true }
+        last.straightening = current.straightening
+        return last != current
     }
 
     private var canUndo: Bool { !undoStack.isEmpty }
@@ -298,81 +308,81 @@ struct PhotoEditorView: View {
                         context.draw(Image(decorative: source, scale: 1), in: CGRect(origin: .zero, size: pixelSize))
                     }
 
-                    // Transparent Overlay for drawing or cropping
-                    if activeTool == .annotate {
-                        // Drawing overlay
-                        Canvas { context, size in
-                            context.clip(to: Path(shownRect))
+                    // The strokes show with every tool: they are part of the saved image.
+                    Canvas { context, size in
+                        context.clip(to: Path(shownRect))
 
-                            // Renders historical paths
-                            for path in currentState.paths {
-                                var pathSwiftUI = Path()
-                                guard let first = path.points.first else { continue }
-                                pathSwiftUI.move(to: first.applying(display))
-                                for point in path.points.dropFirst() {
-                                    pathSwiftUI.addLine(to: point.applying(display))
-                                }
-
-                                var localContext = context
-                                if path.isEraser {
-                                    localContext.blendMode = .clear
-                                } else {
-                                    localContext.blendMode = .normal
-                                }
-                                localContext.stroke(
-                                    pathSwiftUI,
-                                    with: .color(path.color.opacity(path.opacity)),
-                                    style: StrokeStyle(lineWidth: path.lineWidth * lineScale, lineCap: .round, lineJoin: .round)
-                                )
+                        // Renders historical paths
+                        for path in currentState.paths {
+                            var pathSwiftUI = Path()
+                            guard let first = path.points.first else { continue }
+                            pathSwiftUI.move(to: first.applying(display))
+                            for point in path.points.dropFirst() {
+                                pathSwiftUI.addLine(to: point.applying(display))
                             }
 
-                            // Render current drawing path live
-                            if !currentPoints.isEmpty {
-                                var pathSwiftUI = Path()
-                                pathSwiftUI.move(to: currentPoints.first!.applying(display))
-                                for point in currentPoints.dropFirst() {
-                                    pathSwiftUI.addLine(to: point.applying(display))
-                                }
-
-                                var localContext = context
-                                if brushType == .eraser {
-                                    localContext.blendMode = .clear
-                                } else {
-                                    localContext.blendMode = .normal
-                                }
-                                localContext.stroke(
-                                    pathSwiftUI,
-                                    with: .color(brushColor.opacity(brushOpacity)),
-                                    style: StrokeStyle(lineWidth: Self.strokeWidth(brushSize: brushSize, pixelsPerPoint: pixelsPerPoint) * lineScale, lineCap: .round, lineJoin: .round)
-                                )
+                            var localContext = context
+                            if path.isEraser {
+                                localContext.blendMode = .clear
+                            } else {
+                                localContext.blendMode = .normal
                             }
+                            localContext.stroke(
+                                pathSwiftUI,
+                                with: .color(path.color.opacity(path.opacity)),
+                                style: StrokeStyle(lineWidth: path.lineWidth * lineScale, lineCap: .round, lineJoin: .round)
+                            )
                         }
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    let ptImg = value.location.applying(display.inverted())
-                                    // Constraint: only draw inside the original image bounds
-                                    if CGRect(origin: .zero, size: pixelSize).contains(ptImg) {
-                                        currentPoints.append(ptImg)
-                                    }
+
+                        // Render current drawing path live
+                        if !currentPoints.isEmpty {
+                            var pathSwiftUI = Path()
+                            pathSwiftUI.move(to: currentPoints.first!.applying(display))
+                            for point in currentPoints.dropFirst() {
+                                pathSwiftUI.addLine(to: point.applying(display))
+                            }
+
+                            var localContext = context
+                            if brushType == .eraser {
+                                localContext.blendMode = .clear
+                            } else {
+                                localContext.blendMode = .normal
+                            }
+                            localContext.stroke(
+                                pathSwiftUI,
+                                with: .color(brushColor.opacity(brushOpacity)),
+                                style: StrokeStyle(lineWidth: Self.strokeWidth(brushSize: brushSize, pixelsPerPoint: pixelsPerPoint) * lineScale, lineCap: .round, lineJoin: .round)
+                            )
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let ptImg = value.location.applying(display.inverted())
+                                // Constraint: only draw inside the original image bounds
+                                if CGRect(origin: .zero, size: pixelSize).contains(ptImg) {
+                                    currentPoints.append(ptImg)
                                 }
-                                .onEnded { _ in
-                                    if !currentPoints.isEmpty {
-                                        recordState()
-                                        let newPath = DrawingPath(
-                                            points: currentPoints,
-                                            color: brushType == .eraser ? .clear : brushColor,
-                                            lineWidth: Self.strokeWidth(brushSize: brushSize, pixelsPerPoint: pixelsPerPoint),
-                                            opacity: brushType == .eraser ? 1.0 : brushOpacity,
-                                            isEraser: brushType == .eraser
-                                        )
-                                        currentState.paths.append(newPath)
-                                        currentPoints = []
-                                    }
+                            }
+                            .onEnded { _ in
+                                if !currentPoints.isEmpty {
+                                    recordState()
+                                    let newPath = DrawingPath(
+                                        points: currentPoints,
+                                        color: brushType == .eraser ? .clear : brushColor,
+                                        lineWidth: Self.strokeWidth(brushSize: brushSize, pixelsPerPoint: pixelsPerPoint),
+                                        opacity: brushType == .eraser ? 1.0 : brushOpacity,
+                                        isEraser: brushType == .eraser
+                                    )
+                                    currentState.paths.append(newPath)
+                                    currentPoints = []
                                 }
-                        )
-                    } else if activeTool == .crop {
+                            },
+                        including: activeTool == .annotate ? .all : .none
+                    )
+
+                    if activeTool == .crop {
                         // Crop box resizing overlay; shownRect is the whole oriented image here.
                         let cropBox = CGRect(
                             x: shownRect.minX + currentState.cropRectNormalized.origin.x * shownRect.width,
@@ -717,9 +727,10 @@ struct PhotoEditorView: View {
                     value: Binding(
                         get: { currentState.straightening },
                         set: { val in
-                            if activeCropDragHandle == nil {
+                            if Self.startsNewStep(after: undoStack.last, straightening: currentState) {
                                 recordState()
                             }
+                            redoStack.removeAll()
                             currentState.straightening = val
                         }
                     ),

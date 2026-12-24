@@ -1,4 +1,5 @@
 import AppKit
+import ClipboardCore
 import CoreGraphics
 import SwiftUI
 import Testing
@@ -162,6 +163,48 @@ struct PhotoEditorRenderTests {
         let covered = column.filter { $0.a > 128 }.count
 
         #expect(abs(covered - Int(brushSize * 2)) <= 1, "stroke is \(covered) px thick")
+    }
+
+    // MARK: - The editor itself
+
+    @Test("strokes stay in view with every tool: they are part of the saved image", arguments: PhotoEditorView.EditorTool.allCases)
+    @MainActor
+    func strokesShowWithEveryTool(tool: PhotoEditorView.EditorTool) throws {
+        let source = try #require(Self.makeImage(size: CGSize(width: 400, height: 300), topIsRed: true))
+        var state = PhotoEditorView.EditingState()
+        state.paths = [DrawingPath(
+            points: [CGPoint(x: 50, y: 150), CGPoint(x: 350, y: 150)],
+            color: Color(.sRGB, red: 1, green: 0, blue: 1, opacity: 1),
+            lineWidth: 40,
+            opacity: 1,
+            isEraser: false
+        )]
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhotoEditorRenderTests-\(UUID().uuidString)", isDirectory: true)
+        let editor = PhotoEditorView(
+            image: NSImage(cgImage: source, size: CGSize(width: 400, height: 300)),
+            model: try makeTestAppModel(store: ClipStore(storageDirectory: directory), pasteboard: NoPasteboard()),
+            tool: tool,
+            state: state
+        )
+
+        let picture = try #require(ImageRenderer(content: editor).cgImage)
+
+        let stroke = try Self.pixels(of: picture).joined().filter { $0.isClose(to: .magenta) }
+        #expect(stroke.count > 5_000)
+    }
+
+    @Test("one movement of the straighten slider is one step to undo")
+    func straighteningIsOneStep() {
+        let start = PhotoEditorView.EditingState()
+        var turned = start
+        turned.straightening = 0.1
+        var flipped = turned
+        flipped.isFlippedHorizontal = true
+
+        #expect(PhotoEditorView.startsNewStep(after: nil, straightening: start))
+        #expect(!PhotoEditorView.startsNewStep(after: start, straightening: turned))
+        #expect(PhotoEditorView.startsNewStep(after: turned, straightening: flipped))
     }
 
     // MARK: - Helpers
