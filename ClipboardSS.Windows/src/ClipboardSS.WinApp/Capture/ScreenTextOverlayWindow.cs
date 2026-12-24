@@ -13,6 +13,8 @@ namespace ClipboardSS.App.Capture;
 internal sealed class ScreenTextOverlayWindow : Window
 {
     private readonly ScreenSnapshot _snapshot;
+    /// <summary>Decoded once: every mouse move of a drag draws the page again.</summary>
+    private readonly BitmapImage _screenshot;
     private readonly ScreenTextSelectionState _selection;
     private readonly Action _selectionChanged;
     private readonly Action _copy;
@@ -31,6 +33,7 @@ internal sealed class ScreenTextOverlayWindow : Window
         Action dismiss)
     {
         _snapshot = snapshot;
+        _screenshot = LoadImage(snapshot.PngData);
         _selection = selection;
         _selectionChanged = selectionChanged;
         _copy = copy;
@@ -169,7 +172,7 @@ internal sealed class ScreenTextOverlayWindow : Window
         _canvas.Children.Clear();
         var image = new Image
         {
-            Source = LoadImage(_snapshot.PngData),
+            Source = _screenshot,
             Stretch = Stretch.Fill,
             Width = _canvas.ActualWidth,
             Height = _canvas.ActualHeight,
