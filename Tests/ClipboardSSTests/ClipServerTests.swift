@@ -266,7 +266,7 @@ struct ClipServerRequestTests {
 
         let ping = await LivenessPing.ping(
             host: "10.0.0.1", deviceId: setup.localId, localDeviceId: peerId, pairKey: setup.key
-        ) { data in
+        ) { @Sendable data in
             HTTPCodec.encodeResponse(await server.respond(to: try HTTPCodec.parseRequest(data), from: "10.0.0.2"))
         }
         #expect(ping == .alive)
