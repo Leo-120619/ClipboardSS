@@ -1,5 +1,7 @@
 import AppKit
 import ClipboardCore
+import Combine
+import Security
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,6 +13,8 @@ struct LivenessReport: Equatable, Sendable {
     var upgradeRequired: Set<UUID> = []
     /// Devices that answered `400 stale` (clock out of sync) and no valid pong.
     var clockSkew: Set<UUID> = []
+    /// Devices that answered that they have no pairing with this Mac, and no valid pong.
+    var notPaired: Set<UUID> = []
 
     var onlineIds: Set<UUID> { Set(verifiedHosts.keys) }
 
@@ -20,15 +24,16 @@ struct LivenessReport: Equatable, Sendable {
         upgradeRequired.subtract(verifiedHosts.keys)
         clockSkew.formUnion(other.clockSkew)
         clockSkew.subtract(verifiedHosts.keys)
+        notPaired.formUnion(other.notPaired)
+        notPaired.subtract(verifiedHosts.keys)
     }
 }
 
-/// The last clip sent to and received from one paired device, shown on the Devices page.
-struct DeviceClipActivity: Equatable, Sendable {
-    var lastSentAt: Date?
-    /// How the last send ended; nil until a clip was sent this session.
-    var lastSendOutcome: ClipDeliveryOutcome?
-    var lastReceivedAt: Date?
+/// How the last press of a clip's send button is going, shown on that clip for a moment.
+enum ClipSendFeedback: Equatable {
+    case sending
+    case sent(String)
+    case failed(String)
 }
 
 @MainActor
@@ -50,38 +55,50 @@ final class AppModel: ObservableObject {
     @Published var launchAtLoginEnabled: Bool
     @Published var showCoachMarks: Bool
     @Published var currentCoachMarkIndex = 0
-    @Published var showDevices = false
+    @Published var showDevices = false {
+        didSet {
+            // The page showed both; the main window need not repeat them.
+            if oldValue, !showDevices {
+                lastError = nil
+                justPairedDevice = nil
+            }
+        }
+    }
     @Published var joinInProgress = false
     /// Devices found by the last "Scan network" (subnet sweep), offered for pairing next to mDNS peers.
     @Published private(set) var sweptPeers: [Peer] = []
     @Published private(set) var scanInProgress = false
     @Published private(set) var pairedDevices: [PairedDevice] = []
-    /// Live reachability per paired device. In-memory only: it is rebuilt from scratch
-    /// on every refresh, so unpaired devices drop out on their own.
-    @Published private(set) var onlineDeviceIds: Set<UUID> = [] {
-        // Every online transition (full liveness pass or reconnect, both via
-        // `applyLiveness`) retries queued shares.
-        didSet {
-            if !onlineDeviceIds.isSubset(of: oldValue) { processPendingShares() }
-        }
-    }
-    /// Paired devices that answered a ping with 426 (or, found only by the reconnect sweep,
-    /// advertised an older `v` on `/v1/id`). A valid pong clears the flag.
-    @Published private(set) var outdatedDeviceIds: Set<UUID> = []
+    /// What the Devices page and the main window say about the paired devices and about what was
+    /// exchanged with them. Rebuilt by `publishDevices()`.
+    @Published private(set) var devicesSnapshot = DevicesSnapshot()
+    /// The device that was paired a moment ago; the Devices page says so and clears it.
+    @Published var justPairedDevice: PairedDevice?
+    /// Which paired devices answer our pings, and which contact us.
+    private var links = DeviceLinkTracker()
+    /// What was sent and received lately; saved, so that it survives a restart.
+    private var activity = DeviceActivityLog()
+    private let activityURL: URL
+    /// Paired devices that answered a ping with 426 (or, found only by a sweep, advertised an older
+    /// `v` on `/v1/id`). A valid pong clears the flag.
+    private var outdatedDeviceIds: Set<UUID> = []
     /// Paired devices whose last ping was refused as stale: their clock disagrees with ours.
-    /// Shown as "Clock out of sync"; never makes a device online or moves its host.
-    @Published private(set) var clockSkewDeviceIds: Set<UUID> = []
-    /// Paired devices that reached this Mac lately: an authenticated ping or clip within
-    /// `DeviceLink.inboundFreshness`. With `onlineDeviceIds` it tells a two-way link from a
-    /// one-way one.
-    @Published private(set) var hearingFromDeviceIds: Set<UUID> = []
-    /// Last clip sent to / received from each paired device this session.
-    @Published private(set) var clipActivity: [UUID: DeviceClipActivity] = [:]
-    /// When, and from which address, each paired device last authenticated to this Mac.
-    private var lastInbound: [UUID: (host: String?, at: Date)] = [:]
-    /// Devices being pinged back right now because they just contacted us while offline.
-    private var inboundProbes: Set<UUID> = []
-    @Published private(set) var transfers: [FileTransferState] = []
+    private var clockSkewDeviceIds: Set<UUID> = []
+    /// Paired devices that answered the last ping by saying they have no pairing with this Mac.
+    private var notPairedDeviceIds: Set<UUID> = []
+    /// Devices the user is waiting for after "Check again" or "Resume".
+    private var checkingDeviceIds: Set<UUID> = []
+    /// Devices being pinged back because they contacted us while we could not reach them.
+    private var probedDeviceIds: Set<UUID> = []
+    private var isCheckingAllDevices = false
+    /// Failed clip sends the user was told about, until one to that device goes through.
+    private var reportedClipFailures: [UUID: ClipDeliveryOutcome] = [:]
+    private var networkObservers: Set<AnyCancellable> = []
+    /// The time, and the ways to reach and find a device; replaced in tests.
+    var clock: () -> Date = Date.init
+    var pingDevice: @Sendable (PairedDevice, String) async -> PingOutcome
+    var findAddress: @Sendable (Peer) async -> String? = { await PeerBrowser.address(ofService: $0.host) }
+    var sweepSubnet: @Sendable () async -> [Peer] = { await SubnetSweeper.sweep() }
     @Published var pendingSend: PendingSend? {
         // However the picker closes (button or sheet binding), offer any shares still waiting.
         didSet {
@@ -93,10 +110,9 @@ final class AppModel: ObservableObject {
     let pairingCoordinator: PairingCoordinator
     let peerBrowser: PeerBrowser
     private let clipSender: ClipSender
-    private let clipServer: ClipServer
+    let clipServer: ClipServer
     private let fileSender: FileSender
     private let fileReceiver: FileReceiver
-    private var notifiedReceiveIds: Set<String> = []
     /// Folder answer shared by the files of one multi-file share.
     private var receiveBatch = ReceiveBatchDestination()
     /// Receive-folder preference and folder picker; replaced in tests.
@@ -105,8 +121,11 @@ final class AppModel: ObservableObject {
     /// True while a receive prompt is on screen. Its modal loop keeps delivering events,
     /// so files finishing meanwhile wait in `receivesAwaitingPrompt` for its answer.
     private var isShowingReceivePrompt = false
-    private var receivesAwaitingPrompt: [String] = []
-    private var sendTokens: [UUID: CancellationToken] = [:]
+    private var receivesAwaitingPrompt: [(transferId: String, url: URL)] = []
+    /// Files being sent or waiting for it, by the id they have in `activity`.
+    private var sendTokens: [String: CancellationToken] = [:]
+    /// Those handed to `FileSender`, which ends them itself.
+    private var sendsInFlight: Set<String> = []
     private var livenessTask: Task<Void, Never>?
     /// Where shared files are staged while they are being sent.
     let shareStagingDirectory: URL
@@ -116,7 +135,7 @@ final class AppModel: ObservableObject {
     /// outbox only once its files are handed to `FileSender`.
     private(set) var pendingShares: [ShareInbox.PendingDrop] = []
     /// Staging folder per send, removed when that send finishes.
-    private var shareStagingBySend: [UUID: URL] = [:]
+    private var stagingBySend: [String: URL] = [:]
     /// Files waiting for their turn, per device. Each device gets one send at a time (the
     /// receiver caps concurrent sessions per device, and Dart and Windows send serially too).
     private var sendQueues: [UUID: [QueuedFileSend]] = [:]
@@ -132,6 +151,7 @@ final class AppModel: ObservableObject {
     nonisolated static let shareMaxAge: TimeInterval = 24 * 60 * 60
     nonisolated static let shareQueuedMessage =
         "No paired device is reachable. Shared files will be sent when one comes online."
+    nonisolated static let devicesLockedMessage = "Paired devices are locked. Unlock them in Devices."
     private static let livenessInterval = Duration.seconds(5)
     nonisolated static let coachMarksCompletedDefaultsKey = "hasCompletedCoachMarks"
     nonisolated static let launchAtLoginDefaultsKey = "launchAtLoginEnabled"
@@ -160,8 +180,9 @@ final class AppModel: ObservableObject {
     var onReceivedFileCompleted: ((URL) -> Void)?
     /// Called once per clip queued for sending to paired devices.
     var onClipBroadcast: ((ClipItem) -> Void)?
-    /// Called when queued shares need the user: a device must be picked, or none is reachable.
-    var onShareNeedsAttention: (() -> Void)?
+    /// Called when the user is needed and the window may be closed: a device must be picked for
+    /// shared files or none is reachable, or a pairing waits for the numbers to be compared.
+    var onAttentionNeeded: (() -> Void)?
 
     init(
         store: ClipStore,
@@ -199,6 +220,15 @@ final class AppModel: ObservableObject {
         self.clips = store.items
         self.shareStagingDirectory = store.storageDirectory.appendingPathComponent("ShareStaging", isDirectory: true)
         self.shareOutboxDirectory = store.storageDirectory.appendingPathComponent("ShareOutbox", isDirectory: true)
+        self.activityURL = store.storageDirectory.appendingPathComponent("activity.json")
+        let pairedStore = pairingCoordinator.pairedStore
+        let localDeviceId = pairingCoordinator.identity.id
+        self.pingDevice = { device, host in
+            guard let key = try? await pairedStore.getKey(for: device.id) else { return .unverified }
+            return await LivenessPing.ping(host: host, deviceId: device.id, localDeviceId: localDeviceId, pairKey: key) {
+                try await SubnetSweeper.exchange($0, host: host, timeoutMs: 500)
+            }
+        }
         self.clipboardShortcut = .savedClipboardShortcut
         self.screenshotShortcut = .savedScreenshotShortcut
         self.screenTextShortcut = .savedScreenTextShortcut
@@ -207,37 +237,106 @@ final class AppModel: ObservableObject {
         let forceCoachMarks = ProcessInfo.processInfo.environment["CLIPBOARDSS_FORCE_COACH_MARKS"] == "1"
         self.showCoachMarks = forceCoachMarks || !UserDefaults.standard.bool(forKey: Self.coachMarksCompletedDefaultsKey)
         applyLaunchAtLoginPreference()
+        if let saved = try? Data(contentsOf: activityURL) { activity.restore(from: saved, now: Date()) }
     }
 
-    /// Starts the local clip server and peer discovery, and keeps `pairedDevices`
-    /// in sync with the paired-device store (including devices that pair us while
-    /// this app is the target of an incoming request).
+    /// Starts the local clip server and peer discovery, and keeps `pairedDevices` and their
+    /// connection state up to date.
     func startNetworking() {
-        pairingCoordinator.onPairedDevicesChanged = { [weak self] in
-            Task { @MainActor in
-                await self?.refreshPairedDevices()
-                await self?.refreshDeviceLiveness()
-            }
-        }
-        clipServer.onAuthenticatedContact = { [weak self] deviceId, remoteHost, kind in
-            Task { @MainActor in
-                self?.noteAuthenticatedContact(from: deviceId, remoteHost: remoteHost, isClip: kind == .clip)
-            }
-        }
-        clipServer.start()
-        peerBrowser.start()
+        observeDevices()
         Task {
+            // First, so that whatever arrives is known to come from a paired device.
             await refreshPairedDevices()
+            clipServer.start()
+            peerBrowser.start()
             startLivenessRefresh()
         }
     }
 
-    func refreshPairedDevices() async {
-        pairedDevices = await pairingCoordinator.pairedStore.devices
+    /// Takes in what other devices do: they pair, check in, send clips, and come and go.
+    func observeDevices() {
+        pairingCoordinator.onDevicePaired = { [weak self] id in
+            Task { @MainActor in await self?.notePaired(id) }
+        }
+        pairingCoordinator.onHostedPairingNotSaved = { [weak self] in
+            self?.lastError = "The pairing could not be saved on this Mac. Show a new code and try again."
+        }
+        clipServer.onAuthenticatedContact = { [weak self] deviceId, remoteHost in
+            Task { @MainActor in self?.noteAuthenticatedContact(from: deviceId, remoteHost: remoteHost) }
+        }
+        clipServer.onClipReceived = { [weak self] deviceId, type in
+            Task { @MainActor in self?.noteClipReceived(from: deviceId, type: type) }
+        }
+        // A device that appears on the network is checked at once, not up to 5 seconds later.
+        peerBrowser.$peers.dropFirst().removeDuplicates().sink { [weak self] _ in
+            Task { @MainActor in await self?.refreshDeviceLiveness() }
+        }.store(in: &networkObservers)
+        // The other device sends its number while the user is busy there, and this window may be closed.
+        pairingCoordinator.$hostComparison.map { $0 != nil }.removeDuplicates().filter { $0 }.sink { [weak self] _ in
+            self?.showDevices = true
+            self?.onAttentionNeeded?()
+        }.store(in: &networkObservers)
     }
 
-    /// Polls paired-device reachability on its own cadence. Kept off the app's 0.75s
-    /// clipboard poll: network probes are far too expensive to run at that rate.
+    // MARK: - Devices
+
+    /// The keys of the paired devices cannot be read until the user unlocks them.
+    var devicesAreLocked: Bool { pairingCoordinator.pairedStore.needsUnlock }
+
+    private func pairedDevice(_ id: UUID) -> PairedDevice? { pairedDevices.first { $0.id == id } }
+
+    func refreshPairedDevices() async {
+        pairedDevices = await pairingCoordinator.pairedStore.devices
+        let ids = Set(pairedDevices.map(\.id))
+        links.retain(ids)
+        activity.retain(ids)
+        outdatedDeviceIds.formIntersection(ids)
+        clockSkewDeviceIds.formIntersection(ids)
+        notPairedDeviceIds.formIntersection(ids)
+        reportedClipFailures = reportedClipFailures.filter { ids.contains($0.key) }
+        if let device = justPairedDevice, !ids.contains(device.id) { justPairedDevice = nil }
+        publishDevices()
+    }
+
+    /// Brings `devicesSnapshot` up to date. Called after every change to what it shows, and with every
+    /// regular check, because statuses also change by time alone.
+    private func publishDevices() {
+        let now = clock()
+        links.refresh(now: now)
+        let locked = devicesAreLocked
+        let transfers = Dictionary(grouping: activity.active, by: \.deviceId)
+        let devices = pairedDevices.map { device in
+            let status = deviceStatus(device, locked: locked, now: now)
+            var times = activity.times(for: device.id)
+            // Only shown for an offline device; for any other it would mean a redraw with every ping.
+            if status != .offline { times.lastSeenAt = nil }
+            return DeviceSnapshot(
+                device: device,
+                status: status,
+                connectedSince: links.connectedSince(device.id),
+                times: times,
+                transfers: transfers[device.id] ?? []
+            )
+        }
+        let snapshot = DevicesSnapshot(devices: devices, activity: activity.entries)
+        if snapshot != devicesSnapshot { devicesSnapshot = snapshot }
+    }
+
+    private func deviceStatus(_ device: PairedDevice, locked: Bool, now: Date) -> DeviceStatus {
+        DeviceStatus.resolve(
+            paused: !device.connected,
+            locked: locked,
+            needsUpdate: deviceNeedsUpdate(device.id),
+            clockOutOfSync: clockSkewDeviceIds.contains(device.id),
+            reachable: links.isReachable(device.id),
+            heard: links.isHeard(device.id),
+            checking: checkingDeviceIds.contains(device.id) || links.isSettling(device.id, now: now),
+            notPaired: notPairedDeviceIds.contains(device.id)
+        )
+    }
+
+    /// Checks the paired devices on its own cadence. Kept off the app's 0.75 s clipboard poll:
+    /// network requests are far too expensive to run at that rate.
     private func startLivenessRefresh() {
         livenessTask?.cancel()
         livenessTask = Task { [weak self] in
@@ -248,133 +347,197 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func stopLivenessRefresh() {
-        livenessTask?.cancel()
-        livenessTask = nil
-        onlineDeviceIds = []
-        hearingFromDeviceIds = []
-    }
-
-    /// Rebuilds `onlineDeviceIds` from authenticated pings. Devices are pinged
-    /// concurrently with a short timeout, trying the mDNS address before the stored one.
+    /// Pings every paired device, all at once. Skipped while such a check is still running.
     func refreshDeviceLiveness() async {
+        guard !isCheckingAllDevices else { return }
+        isCheckingAllDevices = true
+        defer { isCheckingAllDevices = false }
+        let devices = pairedDevices
+        let check = links.beginCheck()
         let report = await Self.computeLiveness(
-            devices: pairedDevices,
+            devices: devices,
             mdnsPeers: peerBrowser.peers,
-            recentHosts: recentInboundHosts(),
+            recentHosts: links.recentHosts(now: clock()),
+            findAddress: findAddress,
             ping: pingDevice
         )
-        await applyLiveness(report)
-        refreshHearingFrom()
+        await applyLiveness(report, checked: Set(devices.map(\.id)), check: check)
     }
 
-    // MARK: - Inbound contact
-
-    /// Addresses paired devices contacted us from within `DeviceLink.inboundHostLifetime`.
-    /// They only nominate a host to ping; a pong still has to prove it.
-    func recentInboundHosts(now: Date = Date()) -> [UUID: String] {
-        var hosts: [UUID: String] = [:]
-        for (id, contact) in lastInbound {
-            if let host = contact.host, now.timeIntervalSince(contact.at) <= DeviceLink.inboundHostLifetime {
-                hosts[id] = host
-            }
-        }
-        return hosts
-    }
-
-    /// Rebuilds `hearingFromDeviceIds` from the last authenticated contacts.
-    func refreshHearingFrom(now: Date = Date()) {
-        let paired = Set(pairedDevices.map(\.id))
-        lastInbound = lastInbound.filter { paired.contains($0.key) }
-        let hearing = Set(lastInbound.filter { now.timeIntervalSince($0.value.at) <= DeviceLink.inboundFreshness }.keys)
-        if hearing != hearingFromDeviceIds { hearingFromDeviceIds = hearing }
-    }
-
-    /// A paired device just proved itself to this Mac (a ping we answered or a clip we
-    /// accepted) from `remoteHost`. If we cannot reach it right now, ping it back at that
-    /// address at once: its address may have changed since the one we stored.
-    func noteAuthenticatedContact(from deviceId: UUID, remoteHost: String, isClip: Bool, now: Date = Date()) {
-        guard let device = pairedDevices.first(where: { $0.id == deviceId }) else { return }
-        lastInbound[deviceId] = (DeviceLink.nominableHost(remoteHost), now)
-        if !hearingFromDeviceIds.contains(deviceId) { hearingFromDeviceIds.insert(deviceId) }
-        if isClip {
-            clipActivity[deviceId, default: DeviceClipActivity()].lastReceivedAt = now
-        }
-
-        guard !onlineDeviceIds.contains(deviceId), !inboundProbes.contains(deviceId) else { return }
-        let hosts = Self.candidateHosts(
-            for: device,
-            mdnsPeers: peerBrowser.peers,
-            recentHost: lastInbound[deviceId]?.host
-        )
-        guard !hosts.isEmpty else { return }
-        inboundProbes.insert(deviceId)
-        let ping = pingDevice
-        Task {
-            let report = await Self.verify(device, hosts: hosts, ping: ping)
-            inboundProbes.remove(deviceId)
-            // Only a pong changes anything; a miss leaves the regular pass in charge.
-            if report.verifiedHosts[deviceId] != nil {
-                await applyLiveness(report, scope: [deviceId])
-            }
-        }
-    }
-
-    /// Both directions of the link to a paired device, for the Devices page.
-    func linkState(for id: UUID) -> DeviceLinkState {
-        DeviceLink.state(outbound: onlineDeviceIds.contains(id), inbound: hearingFromDeviceIds.contains(id))
-    }
-
-    /// Pings one paired device at one host over `POST /v1/ping` (500 ms timeout).
-    private var pingDevice: @Sendable (PairedDevice, String) async -> PingOutcome {
-        let pairedStore = pairingCoordinator.pairedStore
-        let localDeviceId = pairingCoordinator.identity.id
-        return { device, host in
-            guard let key = try? await pairedStore.getKey(for: device.id) else { return .unverified }
-            return await LivenessPing.ping(host: host, deviceId: device.id, localDeviceId: localDeviceId, pairKey: key) {
-                try await SubnetSweeper.exchange($0, host: host, timeoutMs: 500)
-            }
-        }
-    }
-
-    /// The only place a paired device becomes online, has its stored host changed, or has
-    /// its outdated flag changed, and only from ping results: `/v1/id` and mDNS nominate
-    /// hosts but never prove identity. `scope` limits the online rebuild to those devices;
-    /// nil rebuilds the whole set (so unpaired devices drop out). Returns false when a
-    /// stored-host update failed (its error is left in `lastError`).
-    @discardableResult
-    func applyLiveness(_ report: LivenessReport, scope: Set<UUID>? = nil) async -> Bool {
-        var stored = true
+    /// The only place a paired device becomes reachable, has its stored host changed, or is marked
+    /// as outdated, and only from ping results: `/v1/id` and mDNS nominate hosts but never prove
+    /// identity.
+    /// - Parameters:
+    ///   - checked: the devices `report` is about; nil means all of them.
+    ///   - check: the number `links` gave this check when it began; nil for one that begins now.
+    ///   - definite: a device that did not answer is unreachable at once, without a second try.
+    func applyLiveness(
+        _ report: LivenessReport,
+        checked: Set<UUID>? = nil,
+        check: Int? = nil,
+        definite: Bool = false
+    ) async {
+        let check = check ?? links.beginCheck()
         let updates = Self.hostUpdates(devices: pairedDevices, report: report)
         for (id, host) in updates {
             do {
                 try await pairingCoordinator.pairedStore.updateHost(id, host: host)
             } catch {
-                stored = false
-                lastError = error.localizedDescription
+                lastError = "Could not save the device's address: \(error.localizedDescription)"
             }
         }
         if !updates.isEmpty { await refreshPairedDevices() }
 
-        let outdated = outdatedDeviceIds.subtracting(report.onlineIds).union(report.upgradeRequired)
-        if outdated != outdatedDeviceIds { outdatedDeviceIds = outdated }
+        let now = clock()
+        let before = links.reachableIds
+        for id in pairedDevices.map(\.id) where checked?.contains(id) ?? true {
+            let answered = report.verifiedHosts[id] != nil
+            links.noteCheck(id, check: check, answered: answered, now: now, definite: definite)
+            if answered { activity.noteSeen(id, at: now) }
+            if links.isReachable(id) {
+                outdatedDeviceIds.remove(id)
+                clockSkewDeviceIds.remove(id)
+                notPairedDeviceIds.remove(id)
+                continue
+            }
+            if report.upgradeRequired.contains(id) { outdatedDeviceIds.insert(id) }
+            clockSkewDeviceIds.set(id, report.clockSkew.contains(id))
+            notPairedDeviceIds.set(id, report.notPaired.contains(id))
+        }
+        let after = links.reachableIds
+        // So that "last seen" survives a restart.
+        if !before.isSubset(of: after) { saveActivity() }
+        publishDevices()
 
-        let skewed = scope.map { clockSkewDeviceIds.subtracting($0).union(report.clockSkew) } ?? report.clockSkew
-        if skewed != clockSkewDeviceIds { clockSkewDeviceIds = skewed }
-
-        let online = scope.map { onlineDeviceIds.subtracting($0).union(report.onlineIds) } ?? report.onlineIds
-        if online != onlineDeviceIds { onlineDeviceIds = online }
-
-        // After the first full pass, shares queued for still-offline devices report it.
-        if scope == nil, !hasCompletedLivenessPass {
+        // A device that can be reached again may be what queued shares are waiting for.
+        if !after.isSubset(of: before) { processPendingShares() }
+        // Once every device was checked, shares that still cannot go anywhere are reported.
+        if !hasCompletedLivenessPass, pairedDevices.allSatisfy({ links.isChecked($0.id) }) {
             hasCompletedLivenessPass = true
             processPendingShares(reportUnreachable: true)
         }
-        return stored
+    }
+
+    /// Looks for one device now: "Check again", resuming it, or right after pairing.
+    func checkDevice(_ id: UUID) async {
+        guard let device = pairedDevice(id), device.connected, checkingDeviceIds.insert(id).inserted else { return }
+        publishDevices()
+        _ = await locate(device)
+        checkingDeviceIds.remove(id)
+        publishDevices()
+    }
+
+    /// Pings the device wherever it may be; failing that, sweeps the subnet for hosts claiming its id
+    /// on `/v1/id` and pings those. Returns where it answered.
+    private func locate(_ device: PairedDevice) async -> Peer? {
+        let id = device.id
+        let ping = pingDevice
+        let check = links.beginCheck()
+        let known = await Self.check(
+            device,
+            mdnsPeers: peerBrowser.peers,
+            recentHost: links.recentHosts(now: clock())[id],
+            findAddress: findAddress,
+            ping: ping
+        )
+        var report = known.report
+        // Without its key no device can prove itself, so there is nothing to look for.
+        if report.verifiedHosts[id] == nil, !devicesAreLocked {
+            let claimed = await sweepSubnet().filter { $0.id == id }
+            report.merge(await Self.verify(device, hosts: claimed.map(\.host).filter { !known.tried.contains($0) }, ping: ping))
+            // A v1 peer cannot answer a ping; its advertised version is the only signal.
+            if report.verifiedHosts[id] == nil, claimed.contains(where: \.needsUpdate) {
+                report.upgradeRequired.insert(id)
+            }
+        }
+        await applyLiveness(report, checked: [id], check: check, definite: true)
+        return report.verifiedHosts[id].map { Peer(id: id, name: device.name, host: $0, port: 51888) }
+    }
+
+    /// A paired device just proved itself to this Mac (a ping, a clip or a file request) from
+    /// `remoteHost`. If we cannot reach it right now, ping it back at once: its address may have
+    /// changed since the one we stored.
+    func noteAuthenticatedContact(from deviceId: UUID, remoteHost: String) {
+        guard let device = pairedDevice(deviceId) else { return }
+        let now = clock()
+        links.noteContact(from: deviceId, remoteHost: remoteHost, now: now)
+        activity.noteSeen(deviceId, at: now)
+        publishDevices()
+
+        guard !links.isReachable(deviceId), probedDeviceIds.insert(deviceId).inserted else { return }
+        let check = links.beginCheck()
+        let hosts = Self.candidateHosts(
+            for: device,
+            mdnsPeers: peerBrowser.peers,
+            recentHost: links.recentHosts(now: now)[deviceId]
+        )
+        let ping = pingDevice
+        Task {
+            let report = await Self.verify(device, hosts: hosts, ping: ping)
+            probedDeviceIds.remove(deviceId)
+            // Only a pong changes anything; a miss leaves the regular check in charge.
+            if report.verifiedHosts[deviceId] != nil {
+                await applyLiveness(report, checked: [deviceId], check: check)
+            }
+        }
+    }
+
+    func noteClipReceived(from deviceId: UUID, type: ClipType) {
+        guard let device = pairedDevice(deviceId) else { return }
+        noteClip(type, device.id, device.name, .received, startedAt: clock(), status: .done)
+        activityChanged()
+    }
+
+    private func noteClip(
+        _ type: ClipType,
+        _ deviceId: UUID,
+        _ deviceName: String,
+        _ direction: DeviceActivity.Direction,
+        startedAt: Date,
+        status: DeviceActivity.Status,
+        detail: String? = nil
+    ) {
+        activity.add(DeviceActivity(
+            id: UUID().uuidString.lowercased(),
+            deviceId: deviceId,
+            deviceName: deviceName,
+            direction: direction,
+            kind: type == .image ? .image : .text,
+            startedAt: startedAt,
+            finishedAt: clock(),
+            status: status,
+            detail: detail
+        ))
+    }
+
+    private func activityChanged() {
+        saveActivity()
+        publishDevices()
+    }
+
+    /// Failing to save is not reported: it is only history.
+    func saveActivity() {
+        try? activity.encoded().write(to: activityURL, options: .atomic)
+    }
+
+    func clearActivity() {
+        activity.clearFinished()
+        activityChanged()
+    }
+
+    private func notePaired(_ id: UUID) async {
+        links.forgetCheck(id)
+        outdatedDeviceIds.remove(id)
+        clockSkewDeviceIds.remove(id)
+        notPairedDeviceIds.remove(id)
+        reportedClipFailures[id] = nil
+        await refreshPairedDevices()
+        justPairedDevice = pairedDevice(id)
+        await checkDevice(id)
     }
 
     func isDeviceOnline(_ id: UUID) -> Bool {
-        onlineDeviceIds.contains(id)
+        links.isReachable(id)
     }
 
     /// True when the device advertises an older wire protocol: it is listed, but nothing is sent to it.
@@ -383,7 +546,7 @@ final class AppModel: ObservableObject {
             id,
             mdnsPeers: peerBrowser.peers,
             outdatedDeviceIds: outdatedDeviceIds,
-            verifiedOnlineIds: onlineDeviceIds
+            verifiedOnlineIds: links.reachableIds
         )
     }
 
@@ -404,50 +567,61 @@ final class AppModel: ObservableObject {
         clockSkewDeviceIds.contains(id)
     }
 
-    /// Why a device cannot be sent to right now, for reconnect and file-send errors.
+    /// Why nothing can be sent to a device right now, and what to do about it.
     func unreachableMessage(for id: UUID) -> String {
+        guard let device = pairedDevice(id) else { return "That device is no longer paired." }
+        if !device.connected { return "\(device.name) is paused. Resume it to send." }
+        if devicesAreLocked { return Self.devicesLockedMessage }
         if deviceNeedsUpdate(id) { return ProtocolMismatch.updateOtherDeviceMessage }
-        if deviceClockSkewed(id), let device = pairedDevices.first(where: { $0.id == id }) {
-            return ProtocolMismatch.clockOutOfSyncMessage(deviceNames: [device.name])
+        if deviceClockSkewed(id) { return ProtocolMismatch.clockOutOfSyncMessage(deviceNames: [device.name]) }
+        if notPairedDeviceIds.contains(id), let advice = DeviceStatus.needsPairing.advice(name: device.name) {
+            return advice
         }
-        return "That device is not reachable right now."
+        return "Could not reach \(device.name). Open ClipboardSS on it, on the same Wi-Fi."
     }
 
-    func unpairDevice(_ id: UUID) {
-        Task {
-            do {
-                try await pairingCoordinator.pairedStore.removeDevice(id: id)
-                clipActivity[id] = nil
-                await refreshPairedDevices()
-                refreshHearingFrom()
-            } catch {
-                lastError = error.localizedDescription
-            }
+    /// Pausing ends the device's transfers; resuming looks for it at once.
+    func setDevicePaused(_ id: UUID, _ paused: Bool) async {
+        do {
+            try await pairingCoordinator.pairedStore.setConnected(id, !paused)
+        } catch {
+            lastError = error.localizedDescription
         }
-    }
-
-    func setDeviceConnected(_ id: UUID, _ connected: Bool) {
-        Task {
-            do {
-                if connected { onlineDeviceIds.remove(id) }
-                try await pairingCoordinator.pairedStore.setConnected(id, connected)
-                await refreshPairedDevices()
-                if connected {
-                    _ = await reconnectDevice(id)
-                } else {
-                    lastError = nil
-                }
-            } catch { lastError = error.localizedDescription }
+        await refreshPairedDevices()
+        if paused {
+            await endTransfers(with: id)
+        } else {
+            await checkDevice(id)
         }
     }
 
-    nonisolated static func isDeviceConnectionActive(enabled: Bool, online: Bool) -> Bool {
-        enabled && online
+    func unpairDevice(_ id: UUID) async {
+        await endTransfers(with: id)
+        do {
+            try await pairingCoordinator.pairedStore.removeDevice(id: id)
+        } catch {
+            lastError = error.localizedDescription
+        }
+        await refreshPairedDevices()
+        // Its history goes with it.
+        saveActivity()
     }
 
-    func isDeviceConnected(_ id: UUID) -> Bool {
-        guard let device = pairedDevices.first(where: { $0.id == id }) else { return false }
-        return Self.isDeviceConnectionActive(enabled: device.connected, online: isDeviceOnline(id))
+    /// Asks for Touch ID or the password, so that the paired devices' keys can be read.
+    func unlockDevices() async {
+        let store = pairingCoordinator.pairedStore
+        do {
+            // Blocks until the prompt is answered, so not on the main thread.
+            try await Task.detached(priority: .userInitiated) { try store.unlock() }.value
+        } catch PairKeychainError.status(errSecUserCanceled) {
+            // Still locked, as the user wanted.
+        } catch {
+            lastError = error.localizedDescription
+        }
+        // Their failed checks only meant that the keys were locked.
+        if !devicesAreLocked { pairedDevices.forEach { links.forgetCheck($0.id) } }
+        publishDevices()
+        await refreshDeviceLiveness()
     }
 
     nonisolated static func resolveVerifiedPeer(
@@ -456,7 +630,7 @@ final class AppModel: ObservableObject {
         mdnsPeers: [Peer],
         outdatedDeviceIds: Set<UUID> = []
     ) -> Peer? {
-        guard isDeviceConnectionActive(enabled: device.connected, online: online) else { return nil }
+        guard device.connected, online else { return nil }
         // Never the mDNS-claimed address: only a pong moves the stored host.
         guard let host = device.host, !host.isEmpty else { return nil }
         return storedHostPeer(device, host: host, outdatedDeviceIds: outdatedDeviceIds)
@@ -472,37 +646,6 @@ final class AppModel: ObservableObject {
             port: 51888,
             protocolVersion: outdatedDeviceIds.contains(device.id) ? 1 : ClipEnvelope.currentVersion
         )
-    }
-
-    /// Pings the device at its mDNS and stored addresses; failing that, sweeps the subnet
-    /// for hosts claiming its id on `/v1/id` and pings those. Only a valid pong makes it
-    /// online or moves its stored host.
-    @discardableResult
-    func reconnectDevice(_ id: UUID, reportError: Bool = true) async -> Bool {
-        guard let device = pairedDevices.first(where: { $0.id == id }), device.connected else {
-            return false
-        }
-
-        let ping = pingDevice
-        let tried = Self.candidateHosts(for: device, mdnsPeers: peerBrowser.peers, recentHost: recentInboundHosts()[id])
-        var report = await Self.verify(device, hosts: tried, ping: ping)
-        if report.verifiedHosts[id] == nil {
-            let claimed = await SubnetSweeper.sweep().filter { $0.id == id }
-            report.merge(await Self.verify(device, hosts: claimed.map(\.host).filter { !tried.contains($0) }, ping: ping))
-            // A v1 peer cannot answer a ping; its advertised version is the only signal.
-            if report.verifiedHosts[id] == nil, claimed.contains(where: \.needsUpdate) {
-                report.upgradeRequired.insert(id)
-            }
-        }
-
-        let stored = await applyLiveness(report, scope: [id])
-        guard report.verifiedHosts[id] != nil else {
-            if reportError { lastError = unreachableMessage(for: id) }
-            return false
-        }
-        // Keep a failed stored-host update visible.
-        if stored { lastError = nil }
-        return true
     }
 
     func requestDevices() {
@@ -534,13 +677,93 @@ final class AppModel: ObservableObject {
         clips = items
     }
 
+    // MARK: - Sending clips
+
+    /// Sends `clip` to every paired device that can be sent to, and records how each send ended.
+    /// - Returns: The results, and what the user has to be told: failures that are news, or why the
+    ///   clip could not be sent at all.
+    func send(_ clip: ClipItem, automatic: Bool) async -> (deliveries: [ClipDelivery], notice: String?) {
+        let targets = Self.composeSendTargets(
+            mdnsPeers: peerBrowser.peers,
+            pairedDevices: pairedDevices,
+            outdatedDeviceIds: outdatedDeviceIds,
+            verifiedOnlineIds: links.reachableIds
+        )
+        let startedAt = clock()
+        let deliveries: [ClipDelivery]
+        do {
+            deliveries = try await clipSender.broadcast(clip: clip, to: targets)
+        } catch {
+            return ([], error.localizedDescription)
+        }
+
+        links.refresh(now: clock())
+        var news: [ClipDelivery] = []
+        for delivery in deliveries where pairedDevice(delivery.deviceId) != nil {
+            let id = delivery.deviceId
+            let failure = delivery.outcome.failureMessage
+            if failure == nil {
+                reportedClipFailures[id] = nil
+            } else {
+                // A device that is simply switched off is no news with every copy.
+                if automatic, delivery.outcome == .unreachable, !links.isReachable(id), !links.isHeard(id) { continue }
+                if reportedClipFailures.updateValue(delivery.outcome, forKey: id) != delivery.outcome {
+                    news.append(delivery)
+                }
+            }
+            noteClip(
+                clip.type,
+                id,
+                delivery.deviceName,
+                .sent,
+                startedAt: startedAt,
+                status: failure == nil ? .done : .failed,
+                detail: failure
+            )
+        }
+        activityChanged()
+        return (deliveries, news.isEmpty ? nil : ClipDelivery.message(news))
+    }
+
     /// Sends a clip that was just captured locally (a genuine copy or a new
     /// screenshot) to paired devices.
     func broadcastCaptured(_ clip: ClipItem) {
         onClipBroadcast?(clip)
-        Task { await broadcast(clip: clip) }
+        Task {
+            if let notice = await send(clip, automatic: true).notice { lastError = notice }
+        }
     }
 
+    /// How the last press of each clip's send button is going.
+    @Published private(set) var clipSendFeedback: [UUID: ClipSendFeedback] = [:]
+
+    /// Sends an existing clip to the paired devices on request (the clip card's send button).
+    func sendToDevices(_ clip: ClipItem) {
+        guard clipSendFeedback[clip.id] != .sending else { return }
+        clipSendFeedback[clip.id] = .sending
+        Task {
+            let feedback = await sendOnRequest(clip)
+            clipSendFeedback[clip.id] = feedback
+            if case let .failed(message) = feedback { lastError = message }
+            try? await Task.sleep(for: .seconds(3))
+            if clipSendFeedback[clip.id] == feedback { clipSendFeedback[clip.id] = nil }
+        }
+    }
+
+    private func sendOnRequest(_ clip: ClipItem) async -> ClipSendFeedback {
+        let (deliveries, notice) = await send(clip, automatic: false)
+        guard !deliveries.isEmpty else {
+            if let notice { return .failed(notice) }
+            return .failed(pairedDevices.first(where: \.connected).map { unreachableMessage(for: $0.id) }
+                ?? "There is no device to send to. Add or resume one in Devices.")
+        }
+        let message = ClipDelivery.message(deliveries)
+        return deliveries.allSatisfy { $0.outcome == .delivered } ? .sent(message) : .failed(message)
+    }
+
+    // MARK: - Pairing
+
+    @discardableResult
     func showPairingCode() -> String {
         pairingCoordinator.startHosting()
     }
@@ -549,9 +772,12 @@ final class AppModel: ObservableObject {
         pairingCoordinator.stopHosting()
     }
 
-    /// Unpaired-or-paired devices the user can pick to pair with: mDNS peers plus the last sweep.
+    /// Devices the user can pick to pair with: those found by mDNS or the last sweep that are not
+    /// paired yet and speak this protocol version.
     var pairingCandidates: [Peer] {
-        Self.composeJoinCandidates(mdnsPeers: peerBrowser.peers, sweptPeers: sweptPeers)
+        let pairedIds = Set(pairedDevices.map(\.id))
+        return Self.composeJoinCandidates(mdnsPeers: peerBrowser.peers, sweptPeers: sweptPeers)
+            .filter { !pairedIds.contains($0.id) && !$0.needsUpdate }
     }
 
     /// Sweeps the local subnet for devices mDNS missed, so the user can pick one to pair with.
@@ -560,14 +786,14 @@ final class AppModel: ObservableObject {
         scanInProgress = true
         Task {
             defer { scanInProgress = false }
-            sweptPeers = await SubnetSweeper.sweep()
+            sweptPeers = await sweepSubnet()
         }
     }
 
     /// Starts pairing with the one device the user selected. On success both screens show a
     /// number; the user then calls `confirmJoin()` or `cancelJoin()`.
     func joinWithCode(_ code: String, peer: Peer) {
-        guard code.count == 6, code.allSatisfy(\.isNumber) else {
+        guard code.count == 6, code.allSatisfy({ $0.isASCII && $0.isNumber }) else {
             lastError = "Enter a 6-digit pairing code."
             return
         }
@@ -593,8 +819,6 @@ final class AppModel: ObservableObject {
             defer { joinInProgress = false }
             do {
                 try await pairingCoordinator.confirmPairing()
-                await refreshPairedDevices()
-                await refreshDeviceLiveness()
             } catch PairingError.cancelled {
                 // The user cancelled here; nothing to report.
             } catch {
@@ -621,39 +845,36 @@ final class AppModel: ObservableObject {
         case PairingError.wrongDevice: "A different device answered. Scan again, then choose the device from the list."
         case PairingError.timedOut: "The other device did not confirm in time. Show a new code and try again."
         case PairingError.rejected: "The other device did not accept. Check the code, or show a new one, and try again."
+        case PairingError.notSaved: "The pairing could not be saved on this Mac. Unpair it on the other device, then try again."
         default: "Could not reach that device. Make sure it is showing a code on the same Wi-Fi."
         }
     }
 
+    /// The devices a clip is sent to: every paired one that is not paused, at its stored
+    /// (ping-verified) host and never at an mDNS-claimed one.
     nonisolated static func composeSendTargets(
         mdnsPeers: [Peer],
         pairedDevices: [PairedDevice],
         outdatedDeviceIds: Set<UUID> = [],
         verifiedOnlineIds: Set<UUID> = []
     ) -> [Peer] {
-        var byId: [UUID: Peer] = [:]
-        // Unpaired mDNS peers only count as visible; ClipSender has no key for them.
-        let pairedIds = Set(pairedDevices.map(\.id))
-        for peer in mdnsPeers where !pairedIds.contains(peer.id) {
-            byId[peer.id] = peer
-        }
-        // Paired devices go to their stored (ping-verified) host, never an mDNS-claimed one.
-        // An older mDNS `v` keeps them from being sent to, unless a valid pong proved v2.
+        // An older mDNS `v` keeps a device from being sent to, unless a valid pong proved v2.
         let mdnsOutdated = Set(mdnsPeers.filter(\.needsUpdate).map(\.id)).subtracting(verifiedOnlineIds)
-        for device in pairedDevices where device.connected {
-            if let host = device.host, !host.isEmpty {
-                byId[device.id] = storedHostPeer(device, host: host, outdatedDeviceIds: outdatedDeviceIds.union(mdnsOutdated))
-            }
+        let outdated = outdatedDeviceIds.union(mdnsOutdated)
+        return pairedDevices.compactMap { device in
+            guard device.connected, let host = device.host, !host.isEmpty else { return nil }
+            return storedHostPeer(device, host: host, outdatedDeviceIds: outdated)
         }
-        return Array(byId.values)
     }
 
     /// Hosts to ping for a device: the address it last contacted us from (`recentHost`), its
-    /// current mDNS address(es), then the stored one.
+    /// current mDNS address(es), then the stored one. A Bonjour listing without an address is
+    /// left out; `check` looks that up when these fail.
     nonisolated static func candidateHosts(for device: PairedDevice, mdnsPeers: [Peer], recentHost: String? = nil) -> [String] {
         var hosts: [String] = []
         if let recentHost, !recentHost.isEmpty { hosts.append(recentHost) }
-        for host in mdnsPeers.filter({ $0.id == device.id }).map(\.host) where !hosts.contains(host) {
+        let listed = mdnsPeers.filter { $0.id == device.id && !$0.isUnresolved }
+        for host in listed.map(\.host) where !hosts.contains(host) {
             hosts.append(host)
         }
         if let host = device.host, !host.isEmpty, !hosts.contains(host) {
@@ -672,19 +893,38 @@ final class AppModel: ObservableObject {
         for host in hosts {
             switch await ping(device, host) {
             case .alive:
-                report.verifiedHosts[device.id] = host
-                report.upgradeRequired.remove(device.id)
-                report.clockSkew.remove(device.id)
-                return report
+                return LivenessReport(verifiedHosts: [device.id: host])
             case .upgradeRequired:
                 report.upgradeRequired.insert(device.id)
             case .clockSkew:
                 report.clockSkew.insert(device.id)
-            case .unverified, .notPaired:
+            case .notPaired:
+                report.notPaired.insert(device.id)
+            case .unverified:
                 continue
             }
         }
         return report
+    }
+
+    /// Pings a device at every address it is known by, then at the one behind its Bonjour listing.
+    /// Also returns the addresses that were tried.
+    nonisolated static func check(
+        _ device: PairedDevice,
+        mdnsPeers: [Peer],
+        recentHost: String?,
+        findAddress: @Sendable (Peer) async -> String?,
+        ping: @Sendable (PairedDevice, String) async -> PingOutcome
+    ) async -> (report: LivenessReport, tried: [String]) {
+        var tried = candidateHosts(for: device, mdnsPeers: mdnsPeers, recentHost: recentHost)
+        var report = await verify(device, hosts: tried, ping: ping)
+        if report.verifiedHosts.isEmpty,
+           let listing = mdnsPeers.first(where: { $0.id == device.id && $0.isUnresolved }),
+           let address = await findAddress(listing), !tried.contains(address) {
+            tried.append(address)
+            report.merge(await verify(device, hosts: [address], ping: ping))
+        }
+        return (report, tried)
     }
 
     /// Resolves which paired devices are reachable right now, and where. mDNS and the
@@ -695,13 +935,15 @@ final class AppModel: ObservableObject {
         devices: [PairedDevice],
         mdnsPeers: [Peer],
         recentHosts: [UUID: String] = [:],
+        findAddress: @escaping @Sendable (Peer) async -> String? = { _ in nil },
         ping: @escaping @Sendable (PairedDevice, String) async -> PingOutcome
     ) async -> LivenessReport {
         await withTaskGroup(of: LivenessReport.self) { group in
             for device in devices {
-                let hosts = candidateHosts(for: device, mdnsPeers: mdnsPeers, recentHost: recentHosts[device.id])
-                guard !hosts.isEmpty else { continue }
-                group.addTask { await verify(device, hosts: hosts, ping: ping) }
+                let recentHost = recentHosts[device.id]
+                group.addTask {
+                    await check(device, mdnsPeers: mdnsPeers, recentHost: recentHost, findAddress: findAddress, ping: ping).report
+                }
             }
             var report = LivenessReport()
             for await partial in group { report.merge(partial) }
@@ -731,74 +973,11 @@ final class AppModel: ObservableObject {
         return result
     }
 
-    /// How the last "send to devices" press on a clip ended (true = every paired device
-    /// took it). Shown on that clip's send button for a moment.
-    @Published private(set) var clipSendFeedback: [UUID: Bool] = [:]
-
-    /// Sends an existing clip to the paired devices on request (the clip card's send button).
-    func sendToDevices(_ clip: ClipItem) {
-        Task {
-            let result = await broadcast(clip: clip)
-            let failure = result.map(Self.sendFailureMessage) ?? lastError
-            if let failure { lastError = failure }
-            clipSendFeedback[clip.id] = failure == nil
-            try? await Task.sleep(for: .seconds(2))
-            clipSendFeedback[clip.id] = nil
-        }
-    }
-
-    /// Why a requested send did not reach every paired device; nil when it did.
-    nonisolated static func sendFailureMessage(_ result: ClipSendResult) -> String? {
-        if result.needsUpdateCount > 0 { return ProtocolMismatch.updateOtherDeviceMessage }
-        if !result.clockOutOfSyncPeerNames.isEmpty {
-            return ProtocolMismatch.clockOutOfSyncMessage(deviceNames: result.clockOutOfSyncPeerNames)
-        }
-        if !result.hasPairedTargets { return "No connected paired device to send to." }
-        if result.failureCount == 0 { return nil }
-        if result.successCount > 0 {
-            return "Sent to \(result.successCount), \(result.failureCount) not reachable. See Devices."
-        }
-        return "Could not reach the paired device. See Devices."
-    }
-
-    @discardableResult
-    private func broadcast(clip: ClipItem) async -> ClipSendResult? {
-        let targets = Self.composeSendTargets(
-            mdnsPeers: peerBrowser.peers,
-            pairedDevices: pairedDevices,
-            outdatedDeviceIds: outdatedDeviceIds,
-            verifiedOnlineIds: onlineDeviceIds
-        )
-        do {
-            let result = try await clipSender.broadcast(clip: clip, to: targets)
-            recordClipOutcomes(result.outcomes)
-            if result.needsUpdateCount > 0 {
-                lastError = ProtocolMismatch.updateOtherDeviceMessage
-            } else if !result.clockOutOfSyncPeerNames.isEmpty {
-                lastError = ProtocolMismatch.clockOutOfSyncMessage(deviceNames: result.clockOutOfSyncPeerNames)
-            }
-            return result
-        } catch {
-            lastError = error.localizedDescription
-            return nil
-        }
-    }
-
-    /// Remembers how the last clip send to each device ended, for the Devices page.
-    func recordClipOutcomes(_ outcomes: [UUID: ClipDeliveryOutcome], now: Date = Date()) {
-        for (id, outcome) in outcomes where pairedDevices.contains(where: { $0.id == id }) {
-            var activity = clipActivity[id] ?? DeviceClipActivity()
-            activity.lastSentAt = now
-            activity.lastSendOutcome = outcome
-            clipActivity[id] = activity
-        }
-    }
-
     // MARK: - File transfer
 
-    /// Resolves the reachable `Peer` for a paired device (mDNS first, then stored host).
+    /// The paired device at its verified address; nil while it is paused or out of reach.
     func resolvePeer(for deviceId: UUID) -> Peer? {
-        guard let device = pairedDevices.first(where: { $0.id == deviceId }) else { return nil }
+        guard let device = pairedDevice(deviceId) else { return nil }
         return Self.resolveVerifiedPeer(
             device: device,
             online: isDeviceOnline(deviceId),
@@ -807,48 +986,14 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// Sends a file to a paired device; the Devices view calls it per row.
-    func sendFile(url: URL, to deviceId: UUID) {
-        sendFiles([url], to: deviceId)
-    }
-
-    /// Reconnects once, then queues `urls` (in order) for the device's send queue. A folder
-    /// is zipped first and sent as `<name>.zip`.
+    /// Sends files to a paired device, one after another and in order. A folder is zipped first and
+    /// sent as `<name>.zip`.
     func sendFiles(_ urls: [URL], to deviceId: UUID) {
-        Task {
-            guard await reconnectDevice(deviceId, reportError: false) else {
-                lastError = unreachableMessage(for: deviceId)
-                return
-            }
-            for url in urls {
-                guard FolderArchiver.isDirectory(url) else {
-                    startFileSend(url: url, to: deviceId)
-                    continue
-                }
-                let staging = shareStagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                let archive = await Task.detached { try? FolderArchiver.zip(url, into: staging) }.value
-                guard let archive else {
-                    try? FileManager.default.removeItem(at: staging)
-                    lastError = "Couldn't prepare the folder “\(url.lastPathComponent)” for sending."
-                    continue
-                }
-                if !startFileSend(url: archive, to: deviceId, stagingDirectory: staging) {
-                    try? FileManager.default.removeItem(at: staging)
-                }
-            }
-        }
-    }
-
-    /// Queues a file for the device; it is handed to `FileSender` when its turn comes.
-    /// `stagingDirectory` (a temporary folder holding the file) is removed when the send ends.
-    @discardableResult
-    private func startFileSend(url: URL, to deviceId: UUID, stagingDirectory: URL? = nil) -> Bool {
-        guard !deviceNeedsUpdate(deviceId), resolvePeer(for: deviceId) != nil else {
+        guard let device = pairedDevice(deviceId), device.connected else {
             lastError = unreachableMessage(for: deviceId)
-            return false
+            return
         }
-        enqueueFileSend(url: url, to: deviceId, shareKey: nil, stagingDirectory: stagingDirectory)
-        return true
+        for url in urls { enqueueFileSend(url: url, to: device) }
     }
 
     /// Builds an outbox drop from items the share extension handed over (copying files and
@@ -859,7 +1004,7 @@ final class AppModel: ObservableObject {
             let imported = await Task.detached { (try? ShareInbox.importItems(items, into: outbox)) != nil }.value
             guard imported else {
                 lastError = "Couldn't read the shared item."
-                onShareNeedsAttention?()
+                onAttentionNeeded?()
                 return
             }
             enqueueShares(ShareInbox.pendingDrops(in: outbox))
@@ -869,7 +1014,8 @@ final class AppModel: ObservableObject {
     /// One file waiting its turn in a device's send queue. A share file (`shareKey` set) is
     /// still in the outbox and is staged only when its turn comes.
     private struct QueuedFileSend {
-        let uiId: UUID
+        /// Names the file in the activity, and the transfer on both devices.
+        let id: String
         let url: URL
         let shareKey: String?
     }
@@ -883,114 +1029,180 @@ final class AppModel: ObservableObject {
         let pickedByUser: Bool
     }
 
-    private func enqueueFileSend(url: URL, to deviceId: UUID, shareKey: String?, stagingDirectory: URL? = nil) {
-        let uiId = UUID()
-        if let stagingDirectory { shareStagingBySend[uiId] = stagingDirectory }
-        sendTokens[uiId] = CancellationToken()
-        transfers.insert(
-            FileTransferState(
-                id: uiId,
-                key: uiId.uuidString,
-                fileName: url.lastPathComponent,
-                direction: .sending,
-                progress: 0,
-                status: .inProgress,
-                destinationURL: nil
-            ),
-            at: 0
-        )
-        sendQueues[deviceId, default: []].append(QueuedFileSend(uiId: uiId, url: url, shareKey: shareKey))
-        pumpSendQueue(deviceId)
+    /// Lists a file at once, because finding the device and reading the file take a while, and
+    /// queues it for the device.
+    private func enqueueFileSend(url: URL, to device: PairedDevice, shareKey: String? = nil) {
+        let id = UUID().uuidString.lowercased()
+        let isFolder = FolderArchiver.isDirectory(url)
+        sendTokens[id] = CancellationToken()
+        activity.add(DeviceActivity(
+            id: id,
+            deviceId: device.id,
+            deviceName: device.name,
+            direction: .sent,
+            kind: .file,
+            startedAt: clock(),
+            fileName: SafeName.file(url.lastPathComponent + (isFolder ? ".zip" : "")),
+            byteCount: isFolder ? nil : Self.fileSize(url)
+        ))
+        sendQueues[device.id, default: []].append(QueuedFileSend(id: id, url: url, shareKey: shareKey))
+        publishDevices()
+        pumpSendQueue(device.id)
+    }
+
+    private static func fileSize(_ url: URL) -> Int64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.int64Value
     }
 
     /// Starts the device's next queued send unless one is already in flight.
     private func pumpSendQueue(_ deviceId: UUID) {
-        guard !sendingDevices.contains(deviceId) else { return }
-        while let job = sendQueues[deviceId]?.first {
+        while !sendingDevices.contains(deviceId), let job = sendQueues[deviceId]?.first {
             sendQueues[deviceId]?.removeFirst()
-            if sendQueues[deviceId]?.isEmpty == true { sendQueues[deviceId] = nil }
-            if startQueuedSend(job, to: deviceId) { return }
+            startQueuedSend(job, to: deviceId)
         }
     }
 
-    /// Hands one queued file to `FileSender`. Returns false when it ended without a send
-    /// (cancelled, unreadable, or the device is no longer reachable).
-    private func startQueuedSend(_ job: QueuedFileSend, to deviceId: UUID) -> Bool {
-        let uiId = job.uiId
-        guard let token = sendTokens[uiId], !token.isCancelled else {
-            completeSend(uiId: uiId, status: .cancelled)
-            if let key = job.shareKey {
-                retainUnsentShareFiles(key, leaving: job.url)
-                shareFileHandedOff(key)
-            }
-            return false
-        }
-        guard !deviceNeedsUpdate(deviceId), let peer = resolvePeer(for: deviceId) else {
-            failBeforeHandOff(job, to: deviceId)
-            return false
-        }
-        var url = job.url
-        if let key = job.shareKey {
-            defer { shareFileHandedOff(key) }
-            // Drop the file from the manifest before moving it: a crash in between must not
-            // leave a manifest naming a missing file, which would reject the whole drop.
-            retainUnsentShareFiles(key, leaving: job.url)
-            guard let staged = stageSharedFile(job.url) else {
-                completeSend(uiId: uiId, status: .failed(FileSendError.fileUnreadable.localizedDescription))
-                return false
-            }
-            shareStagingBySend[uiId] = staged.deletingLastPathComponent()
-            url = staged
-        }
-
-        sendingDevices.insert(deviceId)
-        let sender = fileSender
-        let mime = Self.mimeType(for: url)
-        let finish: @Sendable (FileTransferState.Status) async -> Void = { [weak self] status in
-            await MainActor.run {
-                guard let self else { return }
-                self.completeSend(uiId: uiId, status: status)
-                self.sendingDevices.remove(deviceId)
-                self.pumpSendQueue(deviceId)
-            }
-        }
-        Task.detached { [weak self] in
-            do {
-                let outcome = try await sender.sendFile(
-                    at: url,
-                    to: peer,
-                    mimeType: mime,
-                    progress: { p in Task { @MainActor in self?.setTransferProgress(uiId: uiId, progress: p) } },
-                    isCancelled: { token.isCancelled }
-                )
-                await finish(outcome == .delivered ? .completed : .unconfirmed)
-            } catch is CancellationError {
-                await finish(.cancelled)
-            } catch let error as FileSendError where error == .cancelled {
-                await finish(.cancelled)
-            } catch {
-                await finish(.failed(error.localizedDescription))
-            }
-        }
-        return true
-    }
-
-    /// The device went away (or became outdated) while files waited for it. A plain file
-    /// fails; a share's unsent files go back to the outbox queue, so the drop is not lost.
-    private func failBeforeHandOff(_ job: QueuedFileSend, to deviceId: UUID) {
-        let message = unreachableMessage(for: deviceId)
-        lastError = message
-        guard let key = job.shareKey, let inFlight = sharesInFlight.removeValue(forKey: key) else {
-            completeSend(uiId: job.uiId, status: .failed(message))
+    /// Starts one queued send, unless it cannot be read or its device is away.
+    private func startQueuedSend(_ job: QueuedFileSend, to deviceId: UUID) {
+        guard let token = sendTokens[job.id], let device = pairedDevice(deviceId) else {
+            endSend(job.id, .cancelled)
+            leaveShare(job)
             return
         }
-        let siblings = sendQueues[deviceId]?.filter { $0.shareKey == key } ?? []
+        guard let key = job.shareKey else {
+            run(deviceId) { await self.sendPlainFile(job, to: device, token: token) }
+            return
+        }
+        guard !deviceNeedsUpdate(deviceId), let peer = resolvePeer(for: deviceId) else {
+            // The unsent files go back to the outbox, so the drop is not lost.
+            lastError = unreachableMessage(for: deviceId)
+            returnShareToOutbox(key, of: deviceId, with: job)
+            return
+        }
+        // Drop the file from the manifest before moving it: a crash in between must not
+        // leave a manifest naming a missing file, which would reject the whole drop.
+        retainUnsentShareFiles(key, leaving: job.url)
+        let staged = stageSharedFile(job.url)
+        shareFileHandedOff(key)
+        guard let staged else {
+            failSend(job.id, to: device.name, reason: FileSendError.fileUnreadable.localizedDescription)
+            return
+        }
+        stagingBySend[job.id] = staged.deletingLastPathComponent()
+        run(deviceId) { await self.transfer(staged, id: job.id, to: peer, token: token) }
+    }
+
+    /// Runs one send at a time per device, then starts the next.
+    private func run(_ deviceId: UUID, _ send: @escaping @MainActor () async -> Void) {
+        sendingDevices.insert(deviceId)
+        Task {
+            await send()
+            sendingDevices.remove(deviceId)
+            pumpSendQueue(deviceId)
+        }
+    }
+
+    /// Finds the device, zips a folder, then sends.
+    private func sendPlainFile(_ job: QueuedFileSend, to device: PairedDevice, token: CancellationToken) async {
+        guard let peer = await locate(device) else {
+            let reason = unreachableMessage(for: device.id)
+            // The other files waiting for it would each search the network again.
+            let waiting = (sendQueues[device.id] ?? []).filter { $0.shareKey == nil }
+            sendQueues[device.id]?.removeAll { $0.shareKey == nil }
+            for send in [job] + waiting { failSend(send.id, to: device.name, reason: reason) }
+            return
+        }
+        var url = job.url
+        if FolderArchiver.isDirectory(url), !token.isCancelled {
+            let folder = url
+            let staging = shareStagingDirectory.appendingPathComponent(job.id, isDirectory: true)
+            stagingBySend[job.id] = staging
+            guard let archive = await Task.detached(operation: { try? FolderArchiver.zip(folder, into: staging) }).value else {
+                failSend(job.id, to: device.name, reason: "The folder could not be read.")
+                return
+            }
+            let size = Self.fileSize(archive)
+            if activity.update(job.id, { $0.byteCount = size }) { publishDevices() }
+            url = archive
+        }
+        guard !token.isCancelled else {
+            endSend(job.id, .cancelled)
+            return
+        }
+        await transfer(url, id: job.id, to: peer, token: token)
+    }
+
+    private func transfer(_ url: URL, id: String, to peer: Peer, token: CancellationToken) async {
+        sendsInFlight.insert(id)
+        do {
+            let outcome = try await fileSender.sendFile(
+                at: url,
+                to: peer,
+                mimeType: Self.mimeType(for: url),
+                transferId: id,
+                progress: { [weak self] progress in
+                    Task { @MainActor in self?.showProgress(id, progress) }
+                },
+                isCancelled: { token.isCancelled }
+            )
+            switch outcome {
+            case .delivered: endSend(id, .done)
+            case .unconfirmed: endSend(id, .unconfirmed, detail: DeviceActivity.unconfirmedMessage)
+            }
+        } catch let error as FileSendError where error.isCancellation {
+            endSend(id, .cancelled, detail: error == .cancelled ? nil : error.localizedDescription)
+        } catch where token.isCancelled {
+            // Once cancelled here, it does not matter what else went wrong.
+            endSend(id, .cancelled)
+        } catch {
+            failSend(id, to: peer.name, reason: FileTransferFailure.sending(error, deviceName: peer.name))
+        }
+    }
+
+    private func failSend(_ id: String, to deviceName: String, reason: String) {
+        if endSend(id, .failed, detail: reason) { lastError = "Not sent to \(deviceName). \(reason)" }
+    }
+
+    /// The send itself is over: its token, its copy of the file and its entry, all in one step.
+    /// - Returns: Whether its entry was still running. It is not when the user had cancelled it.
+    @discardableResult
+    private func endSend(_ id: String, _ status: DeviceActivity.Status, detail: String? = nil) -> Bool {
+        sendTokens[id] = nil
+        sendsInFlight.remove(id)
+        if let staging = stagingBySend.removeValue(forKey: id) {
+            try? FileManager.default.removeItem(at: staging)
+        }
+        return finishEntry(id, status, detail: detail)
+    }
+
+    /// Ends a running entry of the activity; false when there was none.
+    @discardableResult
+    private func finishEntry(_ id: String, _ status: DeviceActivity.Status, detail: String? = nil, savedURL: URL? = nil) -> Bool {
+        let finishedAt = clock()
+        let wasRunning = activity.update(id) { entry in
+            entry.status = status
+            entry.finishedAt = finishedAt
+            entry.detail = detail
+            entry.savedURL = savedURL
+        }
+        if wasRunning { activityChanged() }
+        return wasRunning
+    }
+
+    private func showProgress(_ id: String, _ progress: Double) {
+        if activity.update(id, { $0.progress = max($0.progress, progress) }) { publishDevices() }
+    }
+
+    /// Puts what is left of an outbox drop back among the waiting ones, as if it had not been queued.
+    private func returnShareToOutbox(_ key: String, of deviceId: UUID, with job: QueuedFileSend? = nil) {
+        guard let inFlight = sharesInFlight.removeValue(forKey: key) else { return }
+        let jobs = [job].compactMap { $0 } + (sendQueues[deviceId] ?? []).filter { $0.shareKey == key }
         sendQueues[deviceId]?.removeAll { $0.shareKey == key }
-        if sendQueues[deviceId]?.isEmpty == true { sendQueues[deviceId] = nil }
-        let jobs = [job] + siblings
-        let ids = Set(jobs.map(\.uiId))
-        ids.forEach { sendTokens[$0] = nil }
-        transfers.removeAll { ids.contains($0.id) }
+        for job in jobs {
+            sendTokens[job.id] = nil
+            activity.withdraw(job.id)
+        }
 
         let remaining = jobs.map(\.url)
         let drop = remaining.count == inFlight.drop.fileURLs.count
@@ -998,6 +1210,14 @@ final class AppModel: ObservableObject {
             : ShareInbox.retain(remaining, in: inFlight.drop)
         pendingShares.append(drop)
         if inFlight.pickedByUser { shareTargetHolds[key] = deviceId }
+        publishDevices()
+    }
+
+    /// A queued file will not be sent: takes it off its outbox drop, if it came from one.
+    private func leaveShare(_ job: QueuedFileSend) {
+        guard let key = job.shareKey else { return }
+        retainUnsentShareFiles(key, leaving: job.url)
+        shareFileHandedOff(key)
     }
 
     /// A file of a queued drop left the queue (staged or cancelled): rewrites the drop's
@@ -1023,35 +1243,55 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Cancels a send: a queued one ends now, an in-flight one at its next chunk
-    /// (receiver-side transfers finish on their own in v1).
-    func cancelTransfer(id: UUID) {
-        for (deviceId, queue) in sendQueues {
-            guard let index = queue.firstIndex(where: { $0.uiId == id }) else { continue }
-            let job = queue[index]
-            sendQueues[deviceId]?.remove(at: index)
-            if sendQueues[deviceId]?.isEmpty == true { sendQueues[deviceId] = nil }
-            completeSend(uiId: id, status: .cancelled)
-            if let key = job.shareKey {
-                retainUnsentShareFiles(key, leaving: job.url)
-                shareFileHandedOff(key)
+    /// Stops a file in either direction: a waiting one now, one on its way at its next chunk.
+    func cancelTransfer(id: String) {
+        guard let entry = activity.find(id), entry.isActive else { return }
+        guard entry.isSent else {
+            Task {
+                // The receiver decides: the file may have been completed at this very moment.
+                await fileReceiver.stopReceiving(transferId: id)
+                finishEntry(id, .cancelled)
             }
             return
         }
+        if let index = sendQueues[entry.deviceId]?.firstIndex(where: { $0.id == id }),
+           let job = sendQueues[entry.deviceId]?.remove(at: index) {
+            endSend(id, .cancelled)
+            leaveShare(job)
+            return
+        }
         sendTokens[id]?.cancel()
+        // While the device is still being looked for, that can take seconds.
+        if !sendsInFlight.contains(id) { finishEntry(id, .cancelled) }
     }
 
-    /// Routes dropped files and folders: send straight to the sole reachable paired device,
-    /// or present a picker when several are reachable.
+    /// A device was paused or is being unpaired: stops its files in both directions. Shared files
+    /// that have not left yet go back to the outbox.
+    private func endTransfers(with deviceId: UUID) async {
+        let shares = Set((sendQueues[deviceId] ?? []).compactMap(\.shareKey))
+        for key in shares { returnShareToOutbox(key, of: deviceId) }
+        for entry in activity.active where entry.deviceId == deviceId && entry.isSent {
+            cancelTransfer(id: entry.id)
+        }
+        await fileReceiver.stopReceiving(from: deviceId)
+    }
+
+    /// Routes dropped files and folders: straight to the only paired or reachable device, or to the
+    /// one the user picks when several are reachable.
     func handleDroppedFiles(_ files: [URL]) {
         guard !files.isEmpty else { return }
 
-        let reachable = pairedDevices.filter { resolvePeer(for: $0.id) != nil }
-        switch reachable.count {
-        case 0:
-            lastError = "No reachable paired device to send to."
+        // The only paired device is looked for again, even if it was out of reach a moment ago.
+        let targets = pairedDevices.count == 1 ? pairedDevices : reachablePairedDevices
+        switch targets.count {
         case 1:
-            sendFiles(files, to: reachable[0].id)
+            sendFiles(files, to: targets[0].id)
+        case 0 where pairedDevices.isEmpty:
+            lastError = "Add a device in Devices first, then drop the file again."
+        case 0 where devicesAreLocked:
+            lastError = Self.devicesLockedMessage
+        case 0:
+            lastError = "None of your devices could be reached. Open ClipboardSS on one, then drop the file again."
         default:
             pendingSend = PendingSend(files: files)
         }
@@ -1125,7 +1365,7 @@ final class AppModel: ObservableObject {
         guard !free.isEmpty else {
             if reportUnreachable, let held = shareTargetHolds.values.first {
                 lastError = unreachableMessage(for: held)
-                onShareNeedsAttention?()
+                onAttentionNeeded?()
             }
             return
         }
@@ -1134,7 +1374,7 @@ final class AppModel: ObservableObject {
         case 0:
             guard reportUnreachable else { return }
             lastError = noShareTargetMessage(reachable: reachable)
-            onShareNeedsAttention?()
+            onAttentionNeeded?()
         case 1:
             sendPendingShares(to: targets[0].id, only: Set(free.map(Self.shareKey)))
         default:
@@ -1142,13 +1382,14 @@ final class AppModel: ObservableObject {
                 files: free.flatMap(\.fileURLs),
                 shareDrops: free.map(Self.shareKey)
             )
-            onShareNeedsAttention?()
+            onAttentionNeeded?()
         }
     }
 
     /// Why queued shares cannot go anywhere: an outdated device, a paired device whose clock
     /// is out of sync, or nothing reachable at all.
     private func noShareTargetMessage(reachable: [PairedDevice]) -> String {
+        if devicesAreLocked { return Self.devicesLockedMessage }
         let paired = pairedDevices.filter(\.connected)
         if !reachable.isEmpty || paired.contains(where: { deviceNeedsUpdate($0.id) }) {
             return ProtocolMismatch.updateOtherDeviceMessage
@@ -1174,7 +1415,7 @@ final class AppModel: ObservableObject {
     /// untouched and returns false.
     @discardableResult
     private func sendPendingShares(to deviceId: UUID, only: Set<String>? = nil, pickedByUser: Bool = false) -> Bool {
-        guard resolvePeer(for: deviceId) != nil, !deviceNeedsUpdate(deviceId) else {
+        guard let device = pairedDevice(deviceId), resolvePeer(for: deviceId) != nil, !deviceNeedsUpdate(deviceId) else {
             lastError = unreachableMessage(for: deviceId)
             return false
         }
@@ -1186,7 +1427,7 @@ final class AppModel: ObservableObject {
             shareTargetHolds[key] = nil
             sharesInFlight[key] = ShareInFlight(drop: share, remaining: share.fileURLs.count, pickedByUser: pickedByUser)
             for source in share.fileURLs {
-                enqueueFileSend(url: source, to: deviceId, shareKey: key)
+                enqueueFileSend(url: source, to: device, shareKey: key)
             }
         }
         return true
@@ -1219,58 +1460,47 @@ final class AppModel: ObservableObject {
     /// Applies an event emitted by the `FileReceiver` (already hopped to the main actor).
     func handleReceiveEvent(_ event: FileTransferReceiveEvent) {
         switch event {
-        case let .started(transferId, fileName, _):
-            if index(ofKey: transferId) == nil {
-                transfers.insert(
-                    FileTransferState(
-                        id: UUID(),
-                        key: transferId,
-                        fileName: fileName,
-                        direction: .receiving,
-                        progress: 0,
-                        status: .inProgress,
-                        destinationURL: nil
-                    ),
-                    at: 0
-                )
-            }
+        case let .started(transferId, fileName, fileSize, sourceDeviceId):
+            // A repeated offer does not start it again.
+            guard let device = pairedDevice(sourceDeviceId), activity.find(transferId)?.isActive != true else { return }
+            activity.add(DeviceActivity(
+                id: transferId,
+                deviceId: device.id,
+                deviceName: device.name,
+                direction: .received,
+                kind: .file,
+                startedAt: clock(),
+                fileName: fileName,
+                byteCount: fileSize
+            ))
+            publishDevices()
         case let .progress(transferId, received, total):
-            if let i = index(ofKey: transferId), total > 0 {
-                transfers[i].progress = Double(received) / Double(total)
-            }
+            if total > 0 { showProgress(transferId, Double(received) / Double(total)) }
         case let .completed(transferId, url):
-            if let i = index(ofKey: transferId) {
-                transfers[i].progress = 1.0
-                transfers[i].status = .completed
-                transfers[i].destinationURL = url
-                postProcessReceivedFile(transferId: transferId)
-            }
+            if finishEntry(transferId, .done, savedURL: url) { postProcessReceivedFile(transferId, at: url) }
         case let .failed(transferId, reason):
-            if let i = index(ofKey: transferId) {
-                transfers[i].status = .failed(reason)
-            }
+            finishEntry(transferId, .failed, detail: reason.message)
         case let .cancelled(transferId):
-            if let i = index(ofKey: transferId) {
-                transfers[i].status = .cancelled
-            }
+            finishEntry(transferId, .cancelled)
         }
-    }
-
-    func clearFinishedTransfers() {
-        transfers.removeAll { !$0.isActive }
     }
 
     func revealInFinder(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            lastError = "The file is no longer there."
+            return
+        }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    /// Applies the receive-folder preference to a finished file, then notifies once.
-    /// Works by transfer id: prompts run a modal loop during which `transfers` can change.
-    private func postProcessReceivedFile(transferId: String) {
+    /// Applies the receive-folder preference to a finished file, then notifies.
+    /// Works by transfer id: prompts run a modal loop during which `activity` can change.
+    private func postProcessReceivedFile(_ transferId: String, at url: URL) {
         guard !isShowingReceivePrompt else {
-            receivesAwaitingPrompt.append(transferId)
+            receivesAwaitingPrompt.append((transferId, url))
             return
         }
+        var savedURL = url
         switch receiveModeProvider() {
         case .unset:
             isShowingReceivePrompt = true
@@ -1288,19 +1518,17 @@ final class AppModel: ObservableObject {
                 decision = answer
             }
             if case let .folder(folder) = decision {
-                moveReceivedFile(transferId: transferId, to: folder)
+                savedURL = moveReceivedFile(transferId, from: url, to: folder)
             }
         case .defaultFolder:
             break
         }
-        notifyReceivedFile(transferId: transferId)
+        onReceivedFileCompleted?(savedURL)
 
         // Files that finished while the prompt was up reuse its answer.
         let waiting = receivesAwaitingPrompt
         receivesAwaitingPrompt = []
-        for id in waiting {
-            postProcessReceivedFile(transferId: id)
-        }
+        for file in waiting { postProcessReceivedFile(file.transferId, at: file.url) }
     }
 
     private func askForReceivePreference() {
@@ -1322,48 +1550,24 @@ final class AppModel: ObservableObject {
     }
 
     /// Moves a received file into `folder`, renaming it if the name is already taken there.
-    private func moveReceivedFile(transferId: String, to folder: URL) {
-        guard let i = index(ofKey: transferId), let source = transfers[i].destinationURL else { return }
-        guard source.deletingLastPathComponent().standardizedFileURL != folder.standardizedFileURL else { return }
+    /// Returns where it is now.
+    private func moveReceivedFile(_ transferId: String, from source: URL, to folder: URL) -> URL {
+        guard source.deletingLastPathComponent().standardizedFileURL != folder.standardizedFileURL else { return source }
         let destination = FileReceiver.uniqueDestination(directory: folder, fileName: source.lastPathComponent)
         do {
             try FileManager.default.moveItem(at: source, to: destination)
-            transfers[i].destinationURL = destination
         } catch {
             lastError = error.localizedDescription
+            return source
         }
-    }
-
-    private func notifyReceivedFile(transferId: String) {
-        guard let i = index(ofKey: transferId),
-              let finalURL = transfers[i].destinationURL,
-              notifiedReceiveIds.insert(transferId).inserted else { return }
-        onReceivedFileCompleted?(finalURL)
+        activity.setSavedURL(transferId, destination)
+        activityChanged()
+        return destination
     }
 
     /// Periodically reaps idle receiver sessions; wired to the app's poll timer.
     func collectTransferGarbage() {
         Task { await fileReceiver.garbageCollect() }
-    }
-
-    private func index(ofKey key: String) -> Int? {
-        transfers.firstIndex { $0.key == key }
-    }
-
-    private func setTransferProgress(uiId: UUID, progress: Double) {
-        if let i = transfers.firstIndex(where: { $0.id == uiId }), transfers[i].isActive {
-            transfers[i].progress = progress
-        }
-    }
-
-    private func completeSend(uiId: UUID, status: FileTransferState.Status) {
-        sendTokens[uiId] = nil
-        if let staging = shareStagingBySend.removeValue(forKey: uiId) {
-            try? FileManager.default.removeItem(at: staging)
-        }
-        guard let i = transfers.firstIndex(where: { $0.id == uiId }) else { return }
-        if status == .completed { transfers[i].progress = 1.0 }
-        transfers[i].status = status
     }
 
     static func mimeType(for url: URL) -> String {
@@ -1691,4 +1895,10 @@ struct ScreenshotReview: Identifiable {
 enum PasteRequest: Equatable {
     case keepClipboardOpenAfterPaste
     case closeClipboardAfterPaste
+}
+
+private extension Set {
+    mutating func set(_ member: Element, _ isMember: Bool) {
+        if isMember { insert(member) } else { remove(member) }
+    }
 }

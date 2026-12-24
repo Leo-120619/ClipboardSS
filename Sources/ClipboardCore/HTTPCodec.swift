@@ -38,33 +38,44 @@ public enum HTTPCodec {
     public static let maxHeaderSize = 16 * 1024
 
     public static func parseRequest(_ data: Data) throws -> HTTPRequest {
+        var reader = HTTPRequestReader()
+        guard let request = try reader.append(data) else { throw HTTPCodecError.incomplete }
+        return request
+    }
+
+    /// Everything of a message before its body.
+    fileprivate struct Head {
+        /// The words of the first line.
+        let start: [String]
+        /// Keyed by lowercase name.
+        let headers: [String: String]
+        /// Bytes up to where the body starts.
+        let length: Int
+        /// Bytes of body the message declares; nil when it does not say.
+        let contentLength: Int?
+    }
+
+    fileprivate static func parseHead(_ data: Data) throws -> Head {
         let range = try headerTerminatorRange(in: data)
-        let headData = data[..<range.lowerBound]
-        let bodyData = data[range.upperBound...]
-        
-        guard let headString = String(data: headData, encoding: .utf8) else {
+        guard let text = String(data: data[..<range.lowerBound], encoding: .utf8) else {
             throw HTTPCodecError.invalidFormat
         }
-
-        var lines = headString.components(separatedBy: "\r\n")
-        guard !lines.isEmpty else { throw HTTPCodecError.invalidFormat }
-
-        let requestLine = lines.removeFirst().components(separatedBy: " ")
-        guard requestLine.count == 3 else { throw HTTPCodecError.invalidFormat }
-
-        let method = requestLine[0]
-        let path = requestLine[1]
+        var lines = text.components(separatedBy: "\r\n")
+        let start = lines.removeFirst().components(separatedBy: " ")
 
         var headers: [String: String] = [:]
         for line in lines {
-            let headerParts = line.components(separatedBy: ": ")
-            if headerParts.count >= 2 {
-                headers[headerParts[0].lowercased()] = headerParts.dropFirst().joined(separator: ": ")
+            let parts = line.components(separatedBy: ": ")
+            if parts.count >= 2 {
+                headers[parts[0].lowercased()] = parts.dropFirst().joined(separator: ": ")
             }
         }
-
-        let body = try resolveBody(bodyData, contentLengthHeader: headers["content-length"])
-        return HTTPRequest(method: method, path: path, headers: headers, body: body)
+        return Head(
+            start: start,
+            headers: headers,
+            length: data.distance(from: data.startIndex, to: range.upperBound),
+            contentLength: try headers["content-length"].map(parseContentLength)
+        )
     }
 
     public static func encodeResponse(_ response: HTTPResponse) -> Data {
@@ -73,6 +84,7 @@ public enum HTTPCodec {
         case 200: reason = "OK"
         case 400: reason = "Bad Request"
         case 401: reason = "Unauthorized"
+        case 404: reason = "Not Found"
         case 413: reason = "Payload Too Large"
         case 431: reason = "Request Header Fields Too Large"
         default: reason = "Status"
@@ -94,32 +106,12 @@ public enum HTTPCodec {
     }
     
     public static func parseResponse(_ data: Data) throws -> HTTPResponse {
-        let range = try headerTerminatorRange(in: data)
-        let headData = data[..<range.lowerBound]
-        let bodyData = data[range.upperBound...]
-        
-        guard let headString = String(data: headData, encoding: .utf8) else {
+        let head = try parseHead(data)
+        guard head.start.count >= 2, let statusCode = Int(head.start[1]) else {
             throw HTTPCodecError.invalidFormat
         }
-
-        var lines = headString.components(separatedBy: "\r\n")
-        guard !lines.isEmpty else { throw HTTPCodecError.invalidFormat }
-
-        let statusLine = lines.removeFirst().components(separatedBy: " ")
-        guard statusLine.count >= 2, let statusCode = Int(statusLine[1]) else {
-            throw HTTPCodecError.invalidFormat
-        }
-
-        var headers: [String: String] = [:]
-        for line in lines {
-            let headerParts = line.components(separatedBy: ": ")
-            if headerParts.count >= 2 {
-                headers[headerParts[0].lowercased()] = headerParts.dropFirst().joined(separator: ": ")
-            }
-        }
-
-        let body = try resolveBody(bodyData, contentLengthHeader: headers["content-length"])
-        return HTTPResponse(statusCode: statusCode, headers: headers, body: body)
+        guard let body = Self.body(of: data, head) else { throw HTTPCodecError.incomplete }
+        return HTTPResponse(statusCode: statusCode, headers: head.headers, body: body)
     }
 
     public static func encodeRequest(_ request: HTTPRequest, host: String) -> Data {
@@ -155,27 +147,47 @@ public enum HTTPCodec {
         throw HTTPCodecError.incomplete
     }
 
-    /// Validates `Content-Length` and returns the body as standalone `Data` (never a slice),
-    /// so callers always see a zero-based buffer.
-    private static func resolveBody(_ bodyData: Data, contentLengthHeader: String?) throws -> Data {
-        guard let rawLength = contentLengthHeader else {
-            return Data(bodyData)
-        }
-        let trimmed = rawLength.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+    private static func parseContentLength(_ raw: String) throws -> Int {
+        let digits = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
         // Only a plain run of ASCII digits is a valid length; Int(_:) alone would accept "-1" or "+5".
-        guard !trimmed.isEmpty, trimmed.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else {
+        guard !digits.isEmpty, digits.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else {
             throw HTTPCodecError.invalidFormat
         }
         // All digits but not representable as Int means it is far beyond any allowed size.
-        guard let contentLength = Int(trimmed) else {
-            throw HTTPCodecError.payloadTooLarge
+        guard let length = Int(digits), length <= maxBodySize else { throw HTTPCodecError.payloadTooLarge }
+        return length
+    }
+
+    /// The body as standalone `Data` (never a slice), so callers always see a zero-based buffer.
+    /// nil while some of it is missing.
+    fileprivate static func body(of message: Data, _ head: Head) -> Data? {
+        let received = message.dropFirst(head.length)
+        guard let length = head.contentLength else { return Data(received) }
+        return received.count < length ? nil : Data(received.prefix(length))
+    }
+}
+
+/// Collects one request from the pieces a connection delivers. The head is parsed only once, and a
+/// piece is only appended: a large body is not copied or searched again for each of them.
+public struct HTTPRequestReader: Sendable {
+    private var received = Data()
+    private var head: HTTPCodec.Head?
+
+    public init() {}
+
+    /// Returns the request once it is complete.
+    public mutating func append(_ piece: Data) throws -> HTTPRequest? {
+        received.append(piece)
+        if head == nil {
+            do {
+                head = try HTTPCodec.parseHead(received)
+            } catch HTTPCodecError.incomplete {
+                return nil
+            }
         }
-        if contentLength > maxBodySize {
-            throw HTTPCodecError.payloadTooLarge
-        }
-        if bodyData.count < contentLength {
-            throw HTTPCodecError.incomplete
-        }
-        return Data(bodyData.prefix(contentLength))
+        guard let head else { return nil }
+        guard head.start.count == 3 else { throw HTTPCodecError.invalidFormat }
+        guard let body = HTTPCodec.body(of: received, head) else { return nil }
+        return HTTPRequest(method: head.start[0], path: head.start[1], headers: head.headers, body: body)
     }
 }

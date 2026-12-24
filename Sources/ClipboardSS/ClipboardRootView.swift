@@ -53,7 +53,7 @@ struct ClipboardRootView: View {
                         }
                         .padding(16)
                     }
-                    .onChange(of: model.currentCoachMarkIndex) { newValue in
+                    .onChange(of: model.currentCoachMarkIndex) { _, newValue in
                         // Steps 2 to 7 (indices 1 to 6) focus on elements inside the latest clip card.
                         // Automatically scroll to the top of the scrollable list to ensure elements are fully visible.
                         if newValue >= 1 && newValue <= 6 {
@@ -100,7 +100,8 @@ struct ClipboardRootView: View {
             return true
         }
         .alert("ClipboardSS", isPresented: Binding(
-            get: { model.lastError != nil },
+            // The Devices page shows errors itself.
+            get: { model.lastError != nil && !model.showDevices },
             set: { if !$0 { model.lastError = nil } }
         )) {
             Button("OK", role: .cancel) {}
@@ -128,13 +129,7 @@ struct ClipboardRootView: View {
                 }
                 .coachMarkTarget(.windowShortcut)
                 Spacer()
-                Button {
-                    model.requestDevices()
-                } label: {
-                    Image(systemName: "laptopcomputer.and.iphone")
-                }
-                .help("Devices")
-                .accessibilityLabel("Devices")
+                DevicesButton(summary: DevicesSummary(model.devicesSnapshot), action: model.requestDevices)
                 Button {
                     model.startScreenTextSelection()
                 } label: {
@@ -191,6 +186,26 @@ struct ClipboardRootView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .padding(16)
+    }
+}
+
+/// Opens the Devices page, and says in a few words how the devices are doing.
+private struct DevicesButton: View {
+    let summary: DevicesSummary
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                StatusDot(tone: summary.tone)
+                Text(summary.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .help("Devices")
+        .accessibilityLabel("Devices: \(summary.text)")
     }
 }
 

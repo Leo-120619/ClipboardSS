@@ -74,7 +74,8 @@ public final class PairingCoordinator: ObservableObject {
     // - commitment and proof checks are constant-time; codes, numbers and keys are never logged.
     private var pending: PendingInitiator?
     private var held: HeldConfirm?
-    private var hostCodeExpiry: Date?
+    /// When `hostCode` stops being valid.
+    @Published public private(set) var hostCodeExpiry: Date?
     /// Bumped whenever hosting ends, so a handler resumed after an await can tell
     /// whether the state it read is still current.
     private var generation = 0
@@ -98,9 +99,11 @@ public final class PairingCoordinator: ObservableObject {
     /// The number to compare while this device is the initiator.
     @Published public private(set) var joinComparison: PairingComparison?
 
-    /// Invoked on the main actor whenever a device is successfully added to the
-    /// paired store, so observers can refresh their view of paired devices.
-    public var onPairedDevicesChanged: (() -> Void)?
+    /// Called on the main actor with each device that was paired, from either side.
+    public var onDevicePaired: ((UUID) -> Void)?
+    /// Called on the main actor when both users confirmed the number while this device is the target,
+    /// but the pairing could not be saved here. As initiator, `confirmPairing()` throws instead.
+    public var onHostedPairingNotSaved: (() -> Void)?
 
     public init(
         identity: DeviceIdentity,
@@ -302,12 +305,18 @@ public final class PairingCoordinator: ObservableObject {
         guard generation == self.generation else { return .rejected }
         endHosting()
 
-        try await pairedStore.addDevice(
-            PairedDevice(id: initiatorId, name: pending.name, host: pending.host),
-            key: pairKey
-        )
+        do {
+            try await pairedStore.addDevice(
+                PairedDevice(id: initiatorId, name: pending.name, host: DeviceLinkTracker.nominableHost(pending.host)),
+                key: pairKey
+            )
+        } catch {
+            logToFile("PairingCoordinator: Could not save the pairing: \(error)")
+            onHostedPairingNotSaved?()
+            throw PairingError.notSaved
+        }
         logToFile("PairingCoordinator: Device paired successfully and saved!")
-        onPairedDevicesChanged?()
+        onDevicePaired?(initiatorId)
         return .paired
     }
 
@@ -477,11 +486,16 @@ public final class PairingCoordinator: ObservableObject {
 
         switch response.statusCode {
         case 200:
-            try await pairedStore.addDevice(
-                PairedDevice(id: join.targetId, name: join.targetName, host: join.peer.host),
-                key: join.pairKey
-            )
-            onPairedDevicesChanged?()
+            do {
+                try await pairedStore.addDevice(
+                    PairedDevice(id: join.targetId, name: join.targetName, host: join.peer.isUnresolved ? nil : join.peer.host),
+                    key: join.pairKey
+                )
+            } catch {
+                logToFile("PairingCoordinator: Could not save the pairing: \(error)")
+                throw PairingError.notSaved
+            }
+            onDevicePaired?(join.targetId)
         case 409: throw PairingError.alreadyPaired
         case 408: throw PairingError.timedOut
         default: throw PairingError.rejected

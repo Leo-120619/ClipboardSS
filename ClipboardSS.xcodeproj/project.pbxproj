@@ -13,6 +13,7 @@
 		10FCBCAC2FDC4D83804526CC /* AppPermission.swift in Sources */ = {isa = PBXBuildFile; fileRef = D347E5B2CF5C3994850F1148 /* AppPermission.swift */; };
 		1153D2E97E2C1E5975D79357 /* LivenessPing.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF3E58D8CA2AD609DC70BE3B /* LivenessPing.swift */; };
 		159769C5F92CED3C98E867F2 /* DevicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E28B29116140529683733A79 /* DevicesView.swift */; };
+		E6CB1EB10314C7A6A72E41AD /* AddDeviceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3E834B5DA0CC78AD2C4465C /* AddDeviceView.swift */; };
 		18C4ECABE234359995367AC3 /* PreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40DD41FBDDCB707B8B0EFCD7 /* PreferencesView.swift */; };
 		1A63F11E5CF74B7B9A34BCD1 /* ScreenTextCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 346F9ECA9E7EBF2719BC9DFC /* ScreenTextCaptureService.swift */; };
 		1B73E4C603E72C038B843963 /* FileTransferPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EE1DF9F2F3021EA4B96D153 /* FileTransferPayload.swift */; };
@@ -176,6 +177,7 @@
 		DE4C72AE22F808B408EF8ACE /* ClipboardWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardWindowController.swift; sourceTree = "<group>"; };
 		DFD4E961237AF34D5E50086B /* VisionTextRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisionTextRecognition.swift; sourceTree = "<group>"; };
 		E28B29116140529683733A79 /* DevicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesView.swift; sourceTree = "<group>"; };
+		C3E834B5DA0CC78AD2C4465C /* AddDeviceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddDeviceView.swift; sourceTree = "<group>"; };
 		E402BD00A36824726C5FD8A2 /* OCRService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRService.swift; sourceTree = "<group>"; };
 		E67979B5670E29278904827E /* FolderArchiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderArchiver.swift; sourceTree = "<group>"; };
 		E859BCA2A7E4252B7E65A6E7 /* TextSnippets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextSnippets.swift; sourceTree = "<group>"; };
@@ -295,6 +297,7 @@
 				461DF30243890CBC60721C45 /* ClipServer.swift */,
 				08ADC8D77A026F929F696A91 /* CoachMarkOverlay.swift */,
 				E28B29116140529683733A79 /* DevicesView.swift */,
+				C3E834B5DA0CC78AD2C4465C /* AddDeviceView.swift */,
 				21C5E1218BCBE0D706904164 /* FileTransferState.swift */,
 				7D437C9C5891BD314C084DE2 /* HotKeyManager.swift */,
 				736D7200E55DDD962C564CCB /* KeychainPairKeyStorage.swift */,
@@ -498,6 +501,7 @@
 				BE6AF7E0D1720A9FB40C3ACD /* ClipboardWindowController.swift in Sources */,
 				AFAA468F6AD10A220223D778 /* CoachMarkOverlay.swift in Sources */,
 				159769C5F92CED3C98E867F2 /* DevicesView.swift in Sources */,
+				E6CB1EB10314C7A6A72E41AD /* AddDeviceView.swift in Sources */,
 				C136422D6A452B156CAF17D0 /* FileTransferState.swift in Sources */,
 				2190300EAF4E4C952F8D1183 /* HotKeyManager.swift in Sources */,
 				EA86067F8F0CFBD67774FCD4 /* KeychainPairKeyStorage.swift in Sources */,

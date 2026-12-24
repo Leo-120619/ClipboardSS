@@ -19,8 +19,10 @@ public final class KeychainPairKeyStorage: PairKeyStorage, @unchecked Sendable {
     private let lock = NSLock()
     /// nil until the keychain has been unlocked in this process.
     private var cache: [UUID: SymmetricKey]?
-    /// Set once the launch's automatic unlock has failed; only `unlock()` clears it.
+    /// Set once the launch's automatic unlock has failed; only `unlock()` clears it. It has a lock
+    /// of its own: `lock` is held while a prompt is on screen, and the main thread must not wait for that.
     private var locked = false
+    private let lockedLock = NSLock()
 
     public convenience init() {
         self.init(keychain: SystemPairKeychain())
@@ -31,11 +33,9 @@ public final class KeychainPairKeyStorage: PairKeyStorage, @unchecked Sendable {
     }
 
     /// True when paired-device keys are unavailable until the user unlocks them.
-    public var needsUnlock: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return locked && cache == nil
-    }
+    public var needsUnlock: Bool { lockedLock.withLock { locked } }
+
+    private func setLocked(_ value: Bool) { lockedLock.withLock { locked = value } }
 
     public func storeKey(_ key: SymmetricKey, for deviceId: UUID) throws {
         let keyData = key.withUnsafeBytes { Data($0) }
@@ -51,7 +51,7 @@ public final class KeychainPairKeyStorage: PairKeyStorage, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let cache { return cache[deviceId] }
-        if locked { throw PairKeychainError.authenticationDeferred }
+        if needsUnlock { throw PairKeychainError.authenticationDeferred }
         return try unlockAll()[deviceId]
     }
 
@@ -80,10 +80,10 @@ public final class KeychainPairKeyStorage: PairKeyStorage, @unchecked Sendable {
             let items = try keychain.loadAllProtected(reason: "unlock the keys for your paired devices")
             let loaded = items.mapValues { SymmetricKey(data: $0) }
             cache = loaded
-            locked = false
+            setLocked(false)
             return loaded
         } catch {
-            locked = true
+            setLocked(true)
             throw error
         }
     }

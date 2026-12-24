@@ -22,6 +22,8 @@ public enum PairingError: Error {
     case noPendingPairing
     /// This device's user cancelled while the confirm was in flight; nothing was stored.
     case cancelled
+    /// Both users confirmed the number, but this device could not save the pairing.
+    case notSaved
 }
 
 public struct PairingSession: Sendable {

@@ -12,14 +12,6 @@ struct FileSenderTests {
         var snapshot: [Double] { lock.lock(); defer { lock.unlock() }; return values }
     }
 
-    final class Counter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var count = 0
-        let cancelAt: Int
-        init(cancelAt: Int) { self.cancelAt = cancelAt }
-        func poll() -> Bool { lock.lock(); defer { lock.unlock() }; count += 1; return count > cancelAt }
-    }
-
     private func makeFile(bytes: Int) throws -> URL {
         let url = try temporaryDirectory().appendingPathComponent("payload.bin")
         try Data((0..<bytes).map { UInt8($0 % 251) }).write(to: url)
@@ -67,18 +59,67 @@ struct FileSenderTests {
         #expect(values.last == 1.0)
     }
 
-    @Test("cancellation mid-stream aborts and issues /v1/file/cancel")
-    func cancelMidStream() async throws {
+    @Test("a cancel while a chunk is on its way aborts, even if it is the last one", arguments: [1_024, 9 * 1_024 * 1_024])
+    func cancelMidStream(bytes: Int) async throws {
         let transport = RecordingTransport()
         let sender = try await makeSender(peerId: peer.id, key: SymmetricKey(size: .bits256), transport: transport)
-        let url = try makeFile(bytes: 9 * 1024 * 1024)
-        // Allow the first isCancelled poll to pass, cancel on the second.
-        let counter = Counter(cancelAt: 1)
 
         await #expect(throws: FileSendError.cancelled) {
-            try await sender.sendFile(at: url, to: peer, isCancelled: { counter.poll() })
+            try await sender.sendFile(at: try makeFile(bytes: bytes), to: peer, isCancelled: {
+                transport.requests.contains { $0.path == "/v1/file/chunk" }
+            })
         }
-        #expect(transport.requests.last?.path == "/v1/file/cancel")
+        #expect(transport.requests.map(\.path) == ["/v1/file/offer", "/v1/file/chunk", "/v1/file/cancel"])
+    }
+
+    @Test("a cancel while the file is being read sends nothing")
+    func cancelWhileHashing() async throws {
+        let transport = RecordingTransport()
+        let sender = try await makeSender(peerId: peer.id, key: SymmetricKey(size: .bits256), transport: transport)
+        await #expect(throws: FileSendError.cancelled) {
+            try await sender.sendFile(at: try makeFile(bytes: 1_024), to: peer, isCancelled: { true })
+        }
+        #expect(transport.requests.isEmpty)
+    }
+
+    @Test("the transfer carries the id it was given")
+    func usesGivenTransferId() async throws {
+        let transport = RecordingTransport()
+        let sender = try await makeSender(peerId: peer.id, key: SymmetricKey(size: .bits256), transport: transport)
+        let id = UUID().uuidString.lowercased()
+        try await sender.sendFile(at: try makeFile(bytes: 1_024), to: peer, transferId: id)
+        #expect(transport.requests.compactMap { $0.headers["x-transfer-id"] } == [id])
+    }
+
+    @Test("a 410 answer means that the transfer was stopped on the other device")
+    func stoppedByReceiver() async throws {
+        let transport = RecordingTransport()
+        transport.statusForPath["/v1/file/chunk"] = 410
+        let sender = try await makeSender(peerId: peer.id, key: SymmetricKey(size: .bits256), transport: transport)
+        do {
+            try await sender.sendFile(at: try makeFile(bytes: 16), to: peer)
+            Issue.record("expected cancelledByReceiver")
+        } catch let error as FileSendError {
+            #expect(error == .cancelledByReceiver(deviceName: "Peer"))
+            #expect(error.isCancellation)
+            #expect(error.localizedDescription == "Cancelled on Peer.")
+        }
+    }
+
+    @Test("a refused offer says what the other device answered")
+    func refusalSaysWhy() async throws {
+        let transport = RecordingTransport()
+        transport.statusForPath["/v1/file/offer"] = 401
+        transport.bodyForPath["/v1/file/offer"] = Data(#"{"status":"paused"}"#.utf8)
+        let sender = try await makeSender(peerId: peer.id, key: SymmetricKey(size: .bits256), transport: transport)
+        do {
+            try await sender.sendFile(at: try makeFile(bytes: 16), to: peer)
+            Issue.record("expected a refusal")
+        } catch let error as FileSendError {
+            #expect(error == .refused(deviceName: "Peer", statusCode: 401, status: "paused"))
+            #expect(!error.isCancellation)
+            #expect(error.localizedDescription == "Sync is paused on Peer.")
+        }
     }
 
     @Test("a non-200 chunk response aborts and issues cancel")

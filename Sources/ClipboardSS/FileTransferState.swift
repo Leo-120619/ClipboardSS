@@ -1,36 +1,6 @@
 import Foundation
 import ClipboardCore
 
-/// UI-facing state for a single in-flight or finished file transfer (either direction).
-struct FileTransferState: Identifiable, Equatable {
-    enum Direction: Equatable {
-        case sending
-        case receiving
-    }
-
-    enum Status: Equatable {
-        case inProgress
-        case completed
-        /// Sent, but the receiver did not confirm in time; it may still have saved the file.
-        case unconfirmed
-        case failed(String)
-        case cancelled
-    }
-
-    let id: UUID
-    /// Stable key: the protocol `transferId` for receives, or the UI id string for sends.
-    let key: String
-    let fileName: String
-    let direction: Direction
-    var progress: Double
-    var status: Status
-    var destinationURL: URL?
-
-    var isActive: Bool { status == .inProgress }
-
-    static let unconfirmedMessage = "The other device did not confirm in time. Check whether the file arrived there."
-}
-
 /// Files dropped onto the window that need a destination device chosen (more than one
 /// reachable paired device). Presented as a picker sheet.
 struct PendingSend: Identifiable, Equatable {

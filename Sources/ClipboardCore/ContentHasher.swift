@@ -17,7 +17,8 @@ public enum ContentHasher {
 
     /// Streaming file hash — reads the file in 1 MiB slices so it never loads the whole
     /// file into memory. Produces the same value as `fileHash(_:)` over the file's bytes.
-    public static func fileHash(contentsOf url: URL) throws -> String {
+    /// Throws `CancellationError` once `isCancelled` says so: a large file takes a while.
+    public static func fileHash(contentsOf url: URL, isCancelled: (() -> Bool)? = nil) throws -> String {
         var hasher = SHA256()
         var prefix = Data("file".utf8)
         prefix.append(0)
@@ -26,6 +27,7 @@ public enum ContentHasher {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            if isCancelled?() == true { throw CancellationError() }
             hasher.update(data: chunk)
         }
         return hex(hasher.finalize())

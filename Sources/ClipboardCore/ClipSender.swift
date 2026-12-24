@@ -20,6 +20,9 @@ public struct Peer: Equatable, Hashable, Sendable {
 
     /// The peer speaks an older wire protocol: list it, but never send to it.
     public var needsUpdate: Bool { protocolVersion < ClipEnvelope.currentVersion }
+
+    /// `host` only names the Bonjour service it was found by; its address is not known yet.
+    public var isUnresolved: Bool { port == 0 }
 }
 
 /// User-facing text for a peer that runs an older (or newer) wire protocol.
@@ -56,59 +59,34 @@ public extension PeerTransport {
     }
 }
 
-public enum SendError: Error {
-    case noPairedPeers
-    case someFailed([Peer: Error])
-}
+/// How one clip send to one paired device ended.
+public struct ClipDelivery: Equatable, Sendable {
+    public let deviceId: UUID
+    public let deviceName: String
+    public let outcome: ClipDeliveryOutcome
 
-public struct ClipSendResult: Equatable, Sendable {
-    public let visiblePeerCount: Int
-    public let pairedPeerCount: Int
-    public let successCount: Int
-    public let failureCount: Int
-    /// Paired peers skipped or refused (426) because they run another protocol version.
-    public let needsUpdateCount: Int
-    /// Names of peers that refused the clip as stale: their clock disagrees with ours.
-    public let clockOutOfSyncPeerNames: [String]
-    /// How the send to each paired peer ended, by device id.
-    public let outcomes: [UUID: ClipDeliveryOutcome]
-
-    public init(
-        visiblePeerCount: Int,
-        pairedPeerCount: Int,
-        successCount: Int,
-        failureCount: Int,
-        needsUpdateCount: Int = 0,
-        clockOutOfSyncPeerNames: [String] = [],
-        outcomes: [UUID: ClipDeliveryOutcome] = [:]
-    ) {
-        self.visiblePeerCount = visiblePeerCount
-        self.pairedPeerCount = pairedPeerCount
-        self.successCount = successCount
-        self.failureCount = failureCount
-        self.needsUpdateCount = needsUpdateCount
-        self.clockOutOfSyncPeerNames = clockOutOfSyncPeerNames
-        self.outcomes = outcomes
+    public init(deviceId: UUID, deviceName: String, outcome: ClipDeliveryOutcome) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.outcome = outcome
     }
 
-    public var hasVisiblePeers: Bool { visiblePeerCount > 0 }
-    public var hasPairedTargets: Bool { pairedPeerCount > 0 }
-}
-
-public struct ClipSendHTTPStatusError: Error, Equatable, Sendable {
-    public let statusCode: Int
-    /// The JSON `status` of the response body, if any.
-    public let status: String?
-
-    public init(statusCode: Int, status: String? = nil) {
-        self.statusCode = statusCode
-        self.status = status
+    /// What to tell the user: "Sent to A and B. Not sent to C. It could not be reached."
+    public static func message(_ deliveries: [ClipDelivery]) -> String {
+        Dictionary(grouping: deliveries, by: \.outcome)
+            .sorted { $0.key.rawValue < $1.key.rawValue }
+            .map { outcome, group in
+                let names = joined(group.map(\.deviceName))
+                return outcome.failureMessage.map { "Not sent to \(names). \($0)" } ?? "Sent to \(names)."
+            }
+            .joined(separator: " ")
     }
 
-    /// 426: the receiver speaks a different wire protocol version.
-    public var isUpgradeRequired: Bool { statusCode == 426 }
-    /// 400 stale: the receiver's clock disagrees with ours by more than the window.
-    public var isStale: Bool { statusCode == 400 && status == "stale" }
+    /// "A", "A and B", "A, B and C".
+    private static func joined(_ names: [String]) -> String {
+        guard let last = names.last, names.count > 1 else { return names.first ?? "" }
+        return "\(names.dropLast().joined(separator: ", ")) and \(last)"
+    }
 }
 
 public struct ClipSender: Sendable {
@@ -116,48 +94,31 @@ public struct ClipSender: Sendable {
     public let pairedStore: PairedDeviceStore
     private let transport: PeerTransport
     private let storageDirectory: URL
-    
+
     public init(identity: DeviceIdentity, pairedStore: PairedDeviceStore, transport: PeerTransport, storageDirectory: URL) {
         self.identity = identity
         self.pairedStore = pairedStore
         self.transport = transport
         self.storageDirectory = storageDirectory
     }
-    
-    public func broadcast(clip: ClipItem, to peers: [Peer]) async throws -> ClipSendResult {
-        let targets = peers.filter { $0.id != identity.id }
-        if targets.isEmpty {
-            return ClipSendResult(visiblePeerCount: 0, pairedPeerCount: 0, successCount: 0, failureCount: 0)
+
+    /// Sends `clip` to every paired device among `peers` at once, and says how each send ended.
+    /// Throws only when the clip's own image cannot be read.
+    public func broadcast(clip: ClipItem, to peers: [Peer]) async throws -> [ClipDelivery] {
+        var targets: [(peer: Peer, key: SymmetricKey)] = []
+        for peer in peers where peer.id != identity.id {
+            if let key = try? await pairedStore.getKey(for: peer.id) { targets.append((peer, key)) }
         }
-        
-        var pairedTargets: [(Peer, SymmetricKey)] = []
-        var outdatedCount = 0
-        var outcomes: [UUID: ClipDeliveryOutcome] = [:]
-        for peer in targets {
-            if let key = try? await pairedStore.getKey(for: peer.id) {
-                if peer.needsUpdate {
-                    outdatedCount += 1
-                    outcomes[peer.id] = .needsUpdate
-                } else {
-                    pairedTargets.append((peer, key))
-                }
-            }
-        }
-        
-        if pairedTargets.isEmpty {
-            return ClipSendResult(visiblePeerCount: targets.count, pairedPeerCount: 0, successCount: 0, failureCount: 0, needsUpdateCount: outdatedCount, outcomes: outcomes)
-        }
-        
-        var imageBase64: String? = nil
-        var imageExtension: String? = nil
-        
-        if clip.type == .image, let path = clip.imagePath {
+
+        var imageBase64: String?
+        var imageExtension: String?
+        // Peers on an older wire protocol are listed but never sent to.
+        if clip.type == .image, let path = clip.imagePath, targets.contains(where: { !$0.peer.needsUpdate }) {
             let fileURL = storageDirectory.appendingPathComponent(path)
-            let data = try Data(contentsOf: fileURL)
-            imageBase64 = data.base64EncodedString()
+            imageBase64 = try Data(contentsOf: fileURL).base64EncodedString()
             imageExtension = fileURL.pathExtension
         }
-        
+
         let payload = ClipPayload(
             id: clip.id,
             type: clip.type,
@@ -169,76 +130,56 @@ public struct ClipSender: Sendable {
             contentHash: clip.contentHash,
             sourceDeviceName: identity.name
         )
-        
-        return try await withThrowingTaskGroup(of: (Peer, Error?).self) { group in
-            for (peer, key) in pairedTargets {
-                group.addTask {
-                    do {
-                        let envelope = try ClipEnvelope.seal(
-                            payload: payload,
-                            purpose: .clip,
-                            sourceDeviceId: identity.id,
-                            recipientDeviceId: peer.id,
-                            pairKey: key
-                        )
-                        let encoder = JSONEncoder()
-                        encoder.dateEncodingStrategy = .iso8601
-                        let envelopeData = try encoder.encode(envelope)
-                        
-                        let request = HTTPRequest(
-                            method: "POST",
-                            path: "/v1/clip",
-                            headers: ["Content-Type": "application/json"],
-                            body: envelopeData
-                        )
-                        let requestData = HTTPCodec.encodeRequest(request, host: "\(peer.host):\(peer.port)")
-                        let responseData = try await transport.send(requestData, to: peer)
-                        let response = try HTTPCodec.parseResponse(responseData)
-                        guard response.statusCode == 200 else {
-                            throw ClipSendHTTPStatusError(
-                                statusCode: response.statusCode,
-                                status: ProtocolMismatch.responseStatus(response.body)
-                            )
-                        }
-                        return (peer, nil)
-                    } catch {
-                        return (peer, error)
-                    }
-                }
-            }
-            
-            var failures: [Peer: Error] = [:]
-            var refusedCount = 0
-            var clockOutOfSync: [String] = []
-            for try await (peer, error) in group {
-                if let error = error {
-                    failures[peer] = error
-                    let statusError = error as? ClipSendHTTPStatusError
-                    if statusError?.isUpgradeRequired == true {
-                        refusedCount += 1
-                        outcomes[peer.id] = .needsUpdate
-                    } else if statusError?.isStale == true {
-                        clockOutOfSync.append(peer.name)
-                        outcomes[peer.id] = .clockOutOfSync
-                    } else if statusError?.statusCode == 401 {
-                        outcomes[peer.id] = .refused
-                    } else {
-                        outcomes[peer.id] = .unreachable
-                    }
-                } else {
-                    outcomes[peer.id] = .delivered
-                }
-            }
 
-            return ClipSendResult(
-                visiblePeerCount: targets.count,
-                pairedPeerCount: pairedTargets.count,
-                successCount: pairedTargets.count - failures.count,
-                failureCount: failures.count,
-                needsUpdateCount: outdatedCount + refusedCount,
-                clockOutOfSyncPeerNames: clockOutOfSync.sorted(),
-                outcomes: outcomes
+        let outcomes = await withTaskGroup(of: (UUID, ClipDeliveryOutcome).self) { group in
+            for (peer, key) in targets {
+                group.addTask { (peer.id, await send(payload, to: peer, key: key)) }
+            }
+            var outcomes: [UUID: ClipDeliveryOutcome] = [:]
+            for await (id, outcome) in group { outcomes[id] = outcome }
+            return outcomes
+        }
+        return targets.map { target in
+            ClipDelivery(
+                deviceId: target.peer.id,
+                deviceName: target.peer.name,
+                outcome: outcomes[target.peer.id] ?? .unreachable
             )
+        }
+    }
+
+    private func send(_ payload: ClipPayload, to peer: Peer, key: SymmetricKey) async -> ClipDeliveryOutcome {
+        if peer.needsUpdate { return .needsUpdate }
+        do {
+            let envelope = try ClipEnvelope.seal(
+                payload: payload,
+                purpose: .clip,
+                sourceDeviceId: identity.id,
+                recipientDeviceId: peer.id,
+                pairKey: key
+            )
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let request = HTTPRequest(
+                method: "POST",
+                path: "/v1/clip",
+                headers: ["Content-Type": "application/json"],
+                body: try encoder.encode(envelope)
+            )
+            let data = try await transport.send(
+                HTTPCodec.encodeRequest(request, host: "\(peer.host):\(peer.port)"),
+                to: peer
+            )
+            let response = try HTTPCodec.parseResponse(data)
+            switch (response.statusCode, ProtocolMismatch.responseStatus(response.body) ?? "") {
+            case (200, _): return .delivered
+            case (426, _): return .needsUpdate
+            case (401, _): return .refused
+            case (400, "stale"): return .clockOutOfSync
+            default: return .rejected
+            }
+        } catch {
+            return .unreachable
         }
     }
 }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import ClipboardCore
@@ -18,11 +19,15 @@ public final class ClipServer: @unchecked Sendable {
     private let advertisesService: Bool
     /// How long an accepted connection may take to deliver one complete request.
     private let requestDeadline: TimeInterval
-    /// Called for every request a paired device authenticated with its pair key (a ping
-    /// answered with a pong, or an accepted clip), with the address it came from.
-    public var onAuthenticatedContact: (@Sendable (_ deviceId: UUID, _ remoteHost: String, _ kind: ContactKind) -> Void)?
-
-    public enum ContactKind: Sendable { case ping, clip }
+    /// Connections being read or answered; only touched on `listenerQueue`.
+    private var openConnections = 0
+    /// More than this at once is no device syncing: they are closed unread.
+    static let maxConnections = 64
+    /// Called for every request a paired device proved itself with (a ping, a clip or a file
+    /// request), with the address it came from.
+    public var onAuthenticatedContact: (@Sendable (_ deviceId: UUID, _ remoteHost: String) -> Void)?
+    /// Called for every clip taken from a paired device.
+    public var onClipReceived: (@Sendable (_ deviceId: UUID, _ type: ClipType) -> Void)?
 
     public init(
         identity: DeviceIdentity,
@@ -160,137 +165,135 @@ public final class ClipServer: @unchecked Sendable {
     /// Largest chunk requested from the socket per receive call.
     static let receiveChunkSize = 64 * 1024
 
-    private func handleConnection(_ connection: NWConnection) {
-        logToFile("ClipServer: Accepted incoming connection from \(connection.endpoint)")
+    /// What has arrived on one connection. Its receives run one after another; only `settle` is
+    /// also called from elsewhere.
+    private final class IncomingRequest: @unchecked Sendable {
+        var reader = HTTPRequestReader()
+        private let lock = NSLock()
+        private var isSettled = false
 
-        /// Tracks whether this connection has produced a complete request (or was otherwise
-        /// resolved) so the accept deadline knows whether to drop it.
-        final class RequestDeadlineState: @unchecked Sendable {
-            private let lock = NSLock()
-            private var resolved = false
-
-            /// Returns true only for the first caller.
-            func resolve() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resolved else { return false }
-                resolved = true
-                return true
+        /// True only for the first caller: the request is complete, unreadable, or was too slow.
+        func settle() -> Bool {
+            lock.withLock {
+                defer { isSettled = true }
+                return !isSettled
             }
         }
-        let deadlineState = RequestDeadlineState()
+    }
 
+    private func handleConnection(_ connection: NWConnection) {
+        guard openConnections < Self.maxConnections else {
+            logToFile("ClipServer: Too many connections; closing the one from \(connection.endpoint)")
+            connection.cancel()
+            return
+        }
+        openConnections += 1
+        logToFile("ClipServer: Accepted incoming connection from \(connection.endpoint)")
+        // Every connection ends in `.cancelled`: answered, refused, too slow or failed.
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            switch state {
+            case .failed:
+                connection?.cancel()
+            case .cancelled:
+                connection?.stateUpdateHandler = nil
+                self?.connectionEnded()
+            default:
+                break
+            }
+        }
+
+        let incoming = IncomingRequest()
         connection.start(queue: .global())
         DispatchQueue.global().asyncAfter(deadline: .now() + requestDeadline) {
-            guard deadlineState.resolve() else { return }
+            guard incoming.settle() else { return }
             logToFile("ClipServer: No complete request within deadline; closing connection")
             connection.cancel()
         }
+        receive(incoming, on: connection)
+    }
 
-        @Sendable func resolveDeadline() -> Bool {
-            deadlineState.resolve()
-        }
+    private func connectionEnded() {
+        listenerQueue.async { self.openConnections -= 1 }
+    }
 
-        @Sendable func receiveNext(accumulatedData: Data) {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: Self.receiveChunkSize) { [weak self] data, _, isComplete, error in
-                guard let self = self else {
-                    _ = resolveDeadline()
-                    connection.cancel()
-                    return
-                }
-                
-                if let error = error {
-                    logToFile("ClipServer: Connection receive error: \(error)")
-                    _ = resolveDeadline()
-                    connection.cancel()
-                    return
-                }
-                
-                var nextData = accumulatedData
-                if let data = data, !data.isEmpty {
-                    nextData.append(data)
-                }
-                
-                do {
-                    let request = try HTTPCodec.parseRequest(nextData)
-                    // The deadline already fired and cancelled this connection.
-                    guard resolveDeadline() else { return }
+    private func receive(_ incoming: IncomingRequest, on connection: NWConnection) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: Self.receiveChunkSize) { [weak self] data, _, isComplete, error in
+            guard let self, error == nil else {
+                if let error { logToFile("ClipServer: Connection receive error: \(error)") }
+                _ = incoming.settle()
+                connection.cancel()
+                return
+            }
+            do {
+                if let request = try incoming.reader.append(data ?? Data()) {
+                    // Not settled here: the deadline already closed this connection.
+                    guard incoming.settle() else { return }
                     logToFile("ClipServer: Successfully parsed request \(request.method) \(request.path)")
                     self.handleRequest(request, on: connection)
-                } catch HTTPCodecError.incomplete {
-                    if isComplete {
-                        logToFile("ClipServer: Connection closed before full request was received")
-                        _ = resolveDeadline()
-                        connection.cancel()
-                    } else {
-                        receiveNext(accumulatedData: nextData)
-                    }
-                } catch HTTPCodecError.payloadTooLarge {
-                    guard resolveDeadline() else { return }
-                    logToFile("ClipServer: Request payload too large")
-                    let resp = HTTPResponse(statusCode: 413, headers: [:], body: Data("Payload Too Large".utf8))
-                    self.sendResponse(resp, on: connection)
-                } catch HTTPCodecError.headersTooLarge {
-                    guard resolveDeadline() else { return }
-                    logToFile("ClipServer: Request headers too large")
-                    let resp = HTTPResponse(statusCode: 431, headers: [:], body: Data("Request Header Fields Too Large".utf8))
-                    self.sendResponse(resp, on: connection)
-                } catch {
-                    guard resolveDeadline() else { return }
-                    logToFile("ClipServer: Failed to parse request: \(error)")
-                    let resp = HTTPResponse(statusCode: 400, headers: [:], body: Data("Bad Request".utf8))
-                    self.sendResponse(resp, on: connection)
+                } else if isComplete {
+                    logToFile("ClipServer: Connection closed before full request was received")
+                    _ = incoming.settle()
+                    connection.cancel()
+                } else {
+                    self.receive(incoming, on: connection)
                 }
+            } catch {
+                guard incoming.settle() else { return }
+                logToFile("ClipServer: Refused a request: \(error)")
+                self.sendResponse(Self.response(toUnreadable: error), on: connection)
             }
         }
-        
-        receiveNext(accumulatedData: Data())
     }
-    
+
+    private static func response(toUnreadable error: Error) -> HTTPResponse {
+        switch error {
+        case HTTPCodecError.payloadTooLarge: textResponse(413, "Payload Too Large")
+        case HTTPCodecError.headersTooLarge: textResponse(431, "Request Header Fields Too Large")
+        default: textResponse(400, "Bad Request")
+        }
+    }
+
+    private static func textResponse(_ statusCode: Int, _ text: String) -> HTTPResponse {
+        HTTPResponse(statusCode: statusCode, headers: [:], body: Data(text.utf8))
+    }
+
     private func handleRequest(_ request: HTTPRequest, on connection: NWConnection) {
-        if request.method == "GET", request.path == "/v1/id" {
-            let resp = HTTPResponse(
+        let remoteHost = Self.remoteHost(from: connection.endpoint)
+        Task { self.sendResponse(await self.respond(to: request, from: remoteHost), on: connection) }
+    }
+
+    /// Answers one request. Everything but `GET /v1/id` is a `POST`.
+    func respond(to request: HTTPRequest, from remoteHost: String) async -> HTTPResponse {
+        switch (request.method, request.path) {
+        case ("GET", "/v1/id"):
+            return HTTPResponse(
                 statusCode: 200,
                 headers: ["Content-Type": "application/json"],
                 body: Self.identityResponseBody(id: identity.id, name: identity.name)
             )
-            self.sendResponse(resp, on: connection)
-        } else if request.method == "POST", request.path == LivenessPing.path {
-            let remoteHost = Self.remoteHost(from: connection.endpoint)
-            Task {
-                let result = await LivenessPing.respond(
-                    body: request.body,
-                    localDeviceId: self.identity.id,
-                    pairedStore: self.pairingCoordinator.pairedStore,
-                    replayGuard: self.replayGuard
-                )
-                // A pong is only sealed for a ping that opened with the pair key.
-                if result.statusCode == 200, let envelope = Self.decodeEnvelope(request.body) {
-                    self.onAuthenticatedContact?(envelope.sourceDeviceId, remoteHost, .ping)
-                }
-                self.sendResponse(
-                    HTTPResponse(statusCode: result.statusCode, headers: ["Content-Type": "application/json"], body: result.body),
-                    on: connection
-                )
+        case ("POST", LivenessPing.path):
+            let result = await LivenessPing.respond(
+                body: request.body,
+                localDeviceId: identity.id,
+                pairedStore: pairingCoordinator.pairedStore,
+                replayGuard: replayGuard
+            )
+            // A pong is only sealed for a ping that opened with the pair key.
+            if result.statusCode == 200, let envelope = Self.decodeEnvelope(request.body) {
+                onAuthenticatedContact?(envelope.sourceDeviceId, remoteHost)
             }
-        } else if request.path == "/v1/clip" {
-            let remoteHost = Self.remoteHost(from: connection.endpoint)
-            Task {
-                self.sendResponse(await self.handleClipRequest(body: request.body, remoteHost: remoteHost), on: connection)
-            }
-        } else if request.path.hasPrefix("/v1/pair/") {
-            // Pairing is plaintext JSON. The 15 s request deadline only covers receiving the
-            // request, so a `/v1/pair/confirm` held up to 60 s for the user still gets its answer.
-            let remoteHost = Self.remoteHost(from: connection.endpoint)
-            Task {
-                self.sendResponse(await self.pairingCoordinator.respond(toPairRequest: request, remoteHost: remoteHost), on: connection)
-            }
-        } else if request.path.hasPrefix("/v1/file/") {
-            handleFileRequest(request, on: connection)
-        } else {
-            logToFile("ClipServer: 404 Not Found path: \(request.path)")
-            let resp = HTTPResponse(statusCode: 404, headers: [:], body: Data("Not Found".utf8))
-            self.sendResponse(resp, on: connection)
+            return Self.jsonResponse(result)
+        case ("POST", "/v1/clip"):
+            return await handleClipRequest(body: request.body, remoteHost: remoteHost)
+        case ("POST", let path) where path.hasPrefix("/v1/pair/"):
+            // Pairing is plaintext JSON. The request deadline only covers receiving the request,
+            // so a `/v1/pair/confirm` held up to 60 s for the user still gets its answer.
+            return await pairingCoordinator.respond(toPairRequest: request, remoteHost: remoteHost)
+        case ("POST", let path) where path.hasPrefix("/v1/file/"):
+            return await handleFileRequest(request, remoteHost: remoteHost)
+        default:
+            logToFile("ClipServer: 404 Not Found \(request.method) \(request.path)")
+            return Self.textResponse(404, "Not Found")
         }
     }
 
@@ -300,10 +303,17 @@ public final class ClipServer: @unchecked Sendable {
             let envelope = try JSONDecoder().decode(ClipEnvelope.self, from: body)
             guard envelope.v == ClipEnvelope.currentVersion else {
                 logToFile("ClipServer: Clip envelope v\(envelope.v) refused; upgrade required")
-                return Self.upgradeRequiredResponse()
+                return Self.jsonResponse(.upgradeRequired)
             }
 
-            guard let key = try await pairingCoordinator.pairedStore.getKey(for: envelope.sourceDeviceId) else {
+            let storedKey: SymmetricKey?
+            do {
+                storedKey = try await pairingCoordinator.pairedStore.getKey(for: envelope.sourceDeviceId)
+            } catch {
+                logToFile("ClipServer: Clipboard receive denied, the keys of the paired devices are locked")
+                return Self.jsonResponse(.locked)
+            }
+            guard let key = storedKey else {
                 logToFile("ClipServer: Clipboard receive denied, sender not paired: \(envelope.sourceDeviceId.uuidString)")
                 return HTTPResponse(statusCode: 401, headers: [:], body: Data("Unauthorized".utf8))
             }
@@ -320,11 +330,12 @@ public final class ClipServer: @unchecked Sendable {
             let check = await replayGuard.check(sourceDeviceId: envelope.sourceDeviceId, nonce: envelope.nonce, sentAt: opened.sentAt)
             if let rejection = FileTransferResponse.rejection(for: check) {
                 logToFile("ClipServer: Clip refused by replay guard: \(check)")
-                return HTTPResponse(statusCode: rejection.statusCode, headers: ["Content-Type": "application/json"], body: rejection.body)
+                return Self.jsonResponse(rejection)
             }
 
+            if let remoteHost { onAuthenticatedContact?(envelope.sourceDeviceId, remoteHost) }
             let result = try await receiver.receive(opened.payload)
-            if let remoteHost { onAuthenticatedContact?(envelope.sourceDeviceId, remoteHost, .clip) }
+            onClipReceived?(envelope.sourceDeviceId, opened.payload.type)
             let status = (result == .duplicate) ? "duplicate" : "ok"
             return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data("{\"status\":\"\(status)\"}".utf8))
         } catch {
@@ -333,50 +344,33 @@ public final class ClipServer: @unchecked Sendable {
         }
     }
 
-    private func handleFileRequest(_ request: HTTPRequest, on connection: NWConnection) {
-        guard let fileReceiver = fileReceiver else {
-            self.sendResponse(HTTPResponse(statusCode: 404, headers: [:], body: Data("Not Found".utf8)), on: connection)
-            return
-        }
-
-        Task {
-            let result: FileTransferResponse
-            switch request.path {
-            case "/v1/file/offer":
-                if let envelope = Self.decodeEnvelope(request.body) {
-                    result = await fileReceiver.handleOffer(envelope: envelope)
-                } else {
-                    result = FileTransferResponse(statusCode: 400, body: Data("{}".utf8))
-                }
-            case "/v1/file/chunk":
-                let transferId = request.headers["x-transfer-id"] ?? ""
-                let index = Int(request.headers["x-chunk-index"] ?? "") ?? -1
-                result = await fileReceiver.handleChunk(transferId: transferId, chunkIndex: index, body: request.body)
-            case "/v1/file/finish":
-                if let envelope = Self.decodeEnvelope(request.body) {
-                    result = await fileReceiver.handleFinish(envelope: envelope)
-                } else {
-                    result = FileTransferResponse(statusCode: 400, body: Data("{}".utf8))
-                }
-            case "/v1/file/cancel":
-                if let envelope = Self.decodeEnvelope(request.body) {
-                    result = await fileReceiver.handleCancel(envelope: envelope)
-                } else {
-                    result = FileTransferResponse(statusCode: 400, body: Data("{}".utf8))
-                }
+    private func handleFileRequest(_ request: HTTPRequest, remoteHost: String) async -> HTTPResponse {
+        guard let fileReceiver else { return Self.textResponse(404, "Not Found") }
+        let result: FileTransferResponse
+        if request.path == "/v1/file/chunk" {
+            result = await fileReceiver.handleChunk(
+                transferId: request.headers["x-transfer-id"] ?? "",
+                chunkIndex: Int(request.headers["x-chunk-index"] ?? "") ?? -1,
+                body: request.body
+            )
+        } else {
+            let envelope = Self.decodeEnvelope(request.body)
+            switch (request.path, envelope) {
+            case let ("/v1/file/offer", envelope?): result = await fileReceiver.handleOffer(envelope: envelope)
+            case let ("/v1/file/finish", envelope?): result = await fileReceiver.handleFinish(envelope: envelope)
+            case let ("/v1/file/cancel", envelope?): result = await fileReceiver.handleCancel(envelope: envelope)
+            case ("/v1/file/offer", nil), ("/v1/file/finish", nil), ("/v1/file/cancel", nil):
+                result = FileTransferResponse(statusCode: 400, body: Data("{}".utf8))
             default:
                 result = FileTransferResponse(statusCode: 404, body: Data("{}".utf8))
             }
-            self.sendResponse(
-                HTTPResponse(statusCode: result.statusCode, headers: ["Content-Type": "application/json"], body: result.body),
-                on: connection
-            )
         }
+        if let deviceId = result.authenticatedDeviceId { onAuthenticatedContact?(deviceId, remoteHost) }
+        return Self.jsonResponse(result)
     }
 
-    static func upgradeRequiredResponse() -> HTTPResponse {
-        let upgrade = FileTransferResponse.upgradeRequired
-        return HTTPResponse(statusCode: upgrade.statusCode, headers: ["Content-Type": "application/json"], body: upgrade.body)
+    private static func jsonResponse(_ response: FileTransferResponse) -> HTTPResponse {
+        HTTPResponse(statusCode: response.statusCode, headers: ["Content-Type": "application/json"], body: response.body)
     }
 
     static func decodeEnvelope(_ body: Data) -> ClipEnvelope? {

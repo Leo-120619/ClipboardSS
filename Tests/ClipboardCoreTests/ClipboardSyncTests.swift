@@ -232,16 +232,15 @@ struct ClipboardSyncTests {
         let clip = ClipItem(type: .text, createdAt: Date(), text: "broadcast", previewText: "broadcast", contentHash: "123")
         let peer = Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)
         
-        let result = try await sender.broadcast(clip: clip, to: [peer])
-        
+        let deliveries = try await sender.broadcast(clip: clip, to: [peer])
+
         #expect(transport.sentRequests.count == 1)
         #expect(transport.sentRequests[0].1.id == peerId)
-        #expect(result.successCount == 1)
-        
+        #expect(deliveries == [ClipDelivery(deviceId: peerId, deviceName: "Phone", outcome: .delivered)])
+
         let selfPeer = Peer(id: myId, name: "Mac", host: "10.0.0.2", port: 8080)
-        let secondResult = try await sender.broadcast(clip: clip, to: [peer, selfPeer])
+        #expect(try await sender.broadcast(clip: clip, to: [selfPeer, peer]) == deliveries)
         #expect(transport.sentRequests.count == 2)
-        #expect(secondResult.successCount == 1)
     }
 
     @Test("ClipSender seals for the recipient and skips peers that need an update")
@@ -258,15 +257,15 @@ struct ClipboardSyncTests {
         try await pairedStore.addDevice(PairedDevice(id: outdatedId, name: "Old"), key: key)
 
         let clip = ClipItem(type: .text, createdAt: Date(), text: "hi", previewText: "hi", contentHash: "123")
-        let result = try await sender.broadcast(clip: clip, to: [
+        let deliveries = try await sender.broadcast(clip: clip, to: [
             Peer(id: currentId, name: "Phone", host: "10.0.0.1", port: 8080),
             Peer(id: outdatedId, name: "Old", host: "10.0.0.2", port: 8080, protocolVersion: 1),
         ])
 
         #expect(transport.sentRequests.count == 1)
         #expect(transport.sentRequests[0].1.id == currentId)
-        #expect(result.successCount == 1)
-        #expect(result.needsUpdateCount == 1)
+        #expect(deliveries.map(\.deviceName) == ["Phone", "Old"])
+        #expect(deliveries.map(\.outcome) == [.delivered, .needsUpdate])
 
         let request = try HTTPCodec.parseRequest(transport.sentRequests[0].0)
         let envelope = try JSONDecoder().decode(ClipEnvelope.self, from: request.body)
@@ -275,55 +274,43 @@ struct ClipboardSyncTests {
         #expect(opened.text == "hi")
     }
 
-    @Test("ClipSender counts a 426 answer as needing an update")
-    func clipSenderCounts426AsNeedsUpdate() async throws {
+    @Test("ClipSender tells apart why a clip did not arrive", arguments: [
+        (426, #"{"status":"upgradeRequired","minVersion":2}"#, ClipDeliveryOutcome.needsUpdate),
+        (401, "Unauthorized", .refused),
+        (400, #"{"status":"stale"}"#, .clockOutOfSync),
+        (400, "Bad Request", .rejected),
+        (500, "Nope", .rejected),
+        (nil, "", .unreachable),
+    ])
+    func clipSenderTellsWhy(statusCode: Int?, body: String, outcome: ClipDeliveryOutcome) async throws {
         let pairedStore = try PairedDeviceStore(storageURL: try syncTemporaryDirectory().appendingPathComponent("keys.json"), keyStorage: FakePairKeyStorage())
         let transport = FakePeerTransport()
-        transport.responseData = HTTPCodec.encodeResponse(
-            HTTPResponse(statusCode: 426, headers: [:], body: Data(#"{"status":"upgradeRequired","minVersion":2}"#.utf8))
-        )
+        if let statusCode {
+            transport.responseData = HTTPCodec.encodeResponse(HTTPResponse(statusCode: statusCode, headers: [:], body: Data(body.utf8)))
+        } else {
+            transport.shouldFail = true
+        }
         let sender = ClipSender(identity: DeviceIdentity(id: UUID(), name: "Mac"), pairedStore: pairedStore, transport: transport, storageDirectory: try syncTemporaryDirectory())
         let peerId = UUID()
         try await pairedStore.addDevice(PairedDevice(id: peerId, name: "Phone"), key: SymmetricKey(size: .bits256))
 
         let clip = ClipItem(type: .text, createdAt: Date(), text: "hi", previewText: "hi", contentHash: "123")
-        let result = try await sender.broadcast(clip: clip, to: [Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)])
-        #expect(result.failureCount == 1)
-        #expect(result.needsUpdateCount == 1)
-        #expect(result.outcomes == [peerId: .needsUpdate])
+        let deliveries = try await sender.broadcast(clip: clip, to: [Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)])
+        #expect(deliveries == [ClipDelivery(deviceId: peerId, deviceName: "Phone", outcome: outcome)])
     }
 
-    @Test("ClipSender reports a 401 as refused by that device")
-    func clipSenderReportsRefusal() async throws {
-        let pairedStore = try PairedDeviceStore(storageURL: try syncTemporaryDirectory().appendingPathComponent("keys.json"), keyStorage: FakePairKeyStorage())
-        let transport = FakePeerTransport()
-        transport.responseData = HTTPCodec.encodeResponse(HTTPResponse(statusCode: 401, headers: [:], body: Data("Paused".utf8)))
-        let sender = ClipSender(identity: DeviceIdentity(id: UUID(), name: "Mac"), pairedStore: pairedStore, transport: transport, storageDirectory: try syncTemporaryDirectory())
-        let peerId = UUID()
-        try await pairedStore.addDevice(PairedDevice(id: peerId, name: "Phone"), key: SymmetricKey(size: .bits256))
-
-        let clip = ClipItem(type: .text, createdAt: Date(), text: "hi", previewText: "hi", contentHash: "123")
-        let result = try await sender.broadcast(clip: clip, to: [Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)])
-        #expect(result.outcomes == [peerId: .refused])
-    }
-
-    @Test("ClipSender reports a stale answer as the clock being out of sync with that device")
-    func clipSenderReportsStaleAsClockOutOfSync() async throws {
-        let pairedStore = try PairedDeviceStore(storageURL: try syncTemporaryDirectory().appendingPathComponent("keys.json"), keyStorage: FakePairKeyStorage())
-        let transport = FakePeerTransport()
-        transport.responseData = HTTPCodec.encodeResponse(
-            HTTPResponse(statusCode: 400, headers: ["Content-Type": "application/json"], body: Data(#"{"status":"stale"}"#.utf8))
+    @Test("the user is told where a clip went, and where not and why")
+    func deliveryMessage() {
+        func message(_ outcomes: KeyValuePairs<String, ClipDeliveryOutcome>) -> String {
+            ClipDelivery.message(outcomes.map { ClipDelivery(deviceId: UUID(), deviceName: $0.key, outcome: $0.value) })
+        }
+        #expect(message(["Phone": .delivered]) == "Sent to Phone.")
+        #expect(message(["Phone": .delivered, "Desk PC": .delivered, "Tablet": .delivered]) == "Sent to Phone, Desk PC and Tablet.")
+        #expect(message(["Phone": .unreachable]) == "Not sent to Phone. It could not be reached.")
+        #expect(
+            message(["Phone": .unreachable, "Desk PC": .delivered])
+                == "Sent to Desk PC. Not sent to Phone. It could not be reached."
         )
-        let sender = ClipSender(identity: DeviceIdentity(id: UUID(), name: "Mac"), pairedStore: pairedStore, transport: transport, storageDirectory: try syncTemporaryDirectory())
-        let peerId = UUID()
-        try await pairedStore.addDevice(PairedDevice(id: peerId, name: "Phone"), key: SymmetricKey(size: .bits256))
-
-        let clip = ClipItem(type: .text, createdAt: Date(), text: "hi", previewText: "hi", contentHash: "123")
-        let result = try await sender.broadcast(clip: clip, to: [Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)])
-        #expect(result.failureCount == 1)
-        #expect(result.clockOutOfSyncPeerNames == ["Phone"])
-        #expect(result.needsUpdateCount == 0)
-        #expect(ProtocolMismatch.clockOutOfSyncMessage(deviceNames: result.clockOutOfSyncPeerNames) == "Clock out of sync with Phone.")
     }
 
     @Test("ClipSender stamps sentAt into every clip it seals")
@@ -341,28 +328,6 @@ struct ClipboardSyncTests {
         let envelope = try JSONDecoder().decode(ClipEnvelope.self, from: request.body)
         let opened = try envelope.openStamped(ClipPayload.self, purpose: .clip, recipientDeviceId: peerId, pairKey: key)
         #expect(abs(opened.sentAt.timeIntervalSinceNow) < 5)
-    }
-
-    @Test("ClipSender treats non-200 responses as failed sends")
-    func clipSenderChecksResponseStatus() async throws {
-        let pairedStore = try PairedDeviceStore(storageURL: try syncTemporaryDirectory().appendingPathComponent("keys.json"), keyStorage: FakePairKeyStorage())
-        let transport = FakePeerTransport()
-        transport.responseData = HTTPCodec.encodeResponse(
-            HTTPResponse(statusCode: 500, headers: [:], body: Data("Nope".utf8))
-        )
-        let myId = UUID()
-        let sender = ClipSender(identity: DeviceIdentity(id: myId, name: "Mac"), pairedStore: pairedStore, transport: transport, storageDirectory: try syncTemporaryDirectory())
-
-        let peerId = UUID()
-        try await pairedStore.addDevice(PairedDevice(id: peerId, name: "Phone"), key: SymmetricKey(size: .bits256))
-
-        let clip = ClipItem(type: .text, createdAt: Date(), text: "broadcast", previewText: "broadcast", contentHash: "123")
-        let peer = Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)
-
-        let result = try await sender.broadcast(clip: clip, to: [peer])
-        #expect(result.successCount == 0)
-        #expect(result.failureCount == 1)
-        #expect(result.outcomes == [peerId: .unreachable])
     }
 }
 

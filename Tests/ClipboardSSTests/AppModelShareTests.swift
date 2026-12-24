@@ -27,7 +27,7 @@ struct AppModelShareTests {
         await fixture.goOnline([fixture.deviceId])
 
         #expect(!FileManager.default.fileExists(atPath: drop.path))
-        #expect(fixture.model.transfers.map(\.fileName) == ["photo.png"])
+        #expect(fixture.model.transfers.map(\.title) == ["photo.png"])
     }
 
     @Test("a drop older than 24 hours is discarded instead of sent")
@@ -157,7 +157,7 @@ struct AppModelShareTests {
         let restarted = try await ShareFixture(transport: restartTransport)
         await restarted.goOnline([restarted.deviceId])
         restarted.model.enqueueShares(relaunched)
-        #expect(restarted.model.transfers.map(\.fileName).sorted() == ["b.png", "c.png"])
+        #expect(restarted.model.transfers.map(\.title).sorted() == ["b.png", "c.png"])
         try await restarted.waitForTransfersToSettle()
         #expect(restartTransport.offeredPaths.count == 2)
         #expect(!FileManager.default.fileExists(atPath: drop.path))
@@ -218,7 +218,7 @@ struct AppModelShareTests {
 
         // Once the picked device is back, the drop goes to it.
         await fixture.goOnline([fixture.deviceIds[0]])
-        #expect(fixture.model.transfers.map(\.fileName) == ["photo.png"])
+        #expect(fixture.model.transfers.map(\.title) == ["photo.png"])
         #expect(!FileManager.default.fileExists(atPath: drop.path))
     }
 
@@ -278,14 +278,14 @@ private struct ShareFixture {
         await model.refreshPairedDevices()
     }
 
-    /// Lands a full liveness pass in which `ids` answered a valid pong at their stored host,
+    /// Lands a full liveness pass in which only `ids` answered a valid pong, at their stored host,
     /// through the same entry point production pings use.
     func goOnline(_ ids: [UUID]) async {
         var report = LivenessReport()
         for (index, id) in deviceIds.enumerated() where ids.contains(id) {
             report.verifiedHosts[id] = "192.0.2.\(index + 1)"
         }
-        await model.applyLiveness(report)
+        await model.applyLiveness(report, definite: true)
     }
 
     func stagedEntries() -> [String] {

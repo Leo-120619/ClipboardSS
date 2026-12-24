@@ -74,7 +74,7 @@ struct AppModelPasteTests {
 
         let targets = AppModel.composeSendTargets(mdnsPeers: mdns, pairedDevices: paired)
 
-        #expect(targets.count == 3)
+        #expect(targets.count == 2, "a device that is not paired is never sent to")
         #expect(targets.first { $0.id == id1 }?.host == "192.168.0.99")
         #expect(targets.first { $0.id == id2 }?.host == "192.168.0.20")
     }
@@ -124,16 +124,17 @@ struct AppModelPasteTests {
     }
 
     @Test("completed receive notifies exactly once with the final path")
-    func completedReceiveNotificationIsDeduplicated() throws {
+    func completedReceiveNotificationIsDeduplicated() async throws {
         let fixture = try AppModelFixture()
-        let previousMode = ReceiveSettings.mode
-        defer { ReceiveSettings.mode = previousMode }
-        ReceiveSettings.mode = .defaultFolder
+        let phone = UUID()
+        try await fixture.model.addPairedDevice(phone)
         let url = fixture.store.storageDirectory.appendingPathComponent("résumé final (2).pdf")
         var notifiedURLs: [URL] = []
         fixture.model.onReceivedFileCompleted = { notifiedURLs.append($0) }
 
-        fixture.model.handleReceiveEvent(.started(transferId: "transfer-1", fileName: url.lastPathComponent, chunkCount: 1))
+        fixture.model.handleReceiveEvent(.started(
+            transferId: "transfer-1", fileName: url.lastPathComponent, fileSize: 1, sourceDeviceId: phone
+        ))
         fixture.model.handleReceiveEvent(.completed(transferId: "transfer-1", url: url))
         fixture.model.handleReceiveEvent(.completed(transferId: "transfer-1", url: url))
 

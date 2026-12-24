@@ -6,6 +6,8 @@ import CryptoKit
 public struct FileTransferResponse: Sendable, Equatable {
     public let statusCode: Int
     public let body: Data
+    /// The paired device this answers, once its envelope was opened with its key and is no replay.
+    public var authenticatedDeviceId: UUID?
 
     public init(statusCode: Int, body: Data) {
         self.statusCode = statusCode
@@ -27,6 +29,10 @@ public struct FileTransferResponse: Sendable, Equatable {
         ["status": "upgradeRequired", "minVersion": ClipEnvelope.currentVersion]
     )
 
+    /// 503: the keys of the paired devices are locked, so no envelope can be opened until the user
+    /// unlocks them. Not 401, which says that the sender is not paired.
+    public static let locked = FileTransferResponse.json(503, ["status": "locked"])
+
     /// 400: `sentAt` is outside the freshness window (clocks out of sync, or an old capture).
     public static let stale = FileTransferResponse.json(400, ["status": "stale"])
     /// 409: this `(sourceDeviceId, nonce)` was already accepted.
@@ -44,10 +50,10 @@ public struct FileTransferResponse: Sendable, Equatable {
 
 /// UI-facing events emitted as a transfer progresses on the receiving side.
 public enum FileTransferReceiveEvent: Sendable, Equatable {
-    case started(transferId: String, fileName: String, chunkCount: Int)
+    case started(transferId: String, fileName: String, fileSize: Int64, sourceDeviceId: UUID)
     case progress(transferId: String, received: Int, total: Int)
     case completed(transferId: String, url: URL)
-    case failed(transferId: String, reason: String)
+    case failed(transferId: String, reason: FileReceiveFailure)
     case cancelled(transferId: String)
 }
 
@@ -146,19 +152,12 @@ public actor FileReceiver {
     // MARK: - Offer
 
     public func handleOffer(envelope: ClipEnvelope) async -> FileTransferResponse {
-        guard envelope.v == ClipEnvelope.currentVersion else { return .upgradeRequired }
-        guard let key = try? await pairedStore.getKey(for: envelope.sourceDeviceId) else {
-            return .json(401, ["status": "unpaired"])
+        await respond(to: envelope, as: FileOfferPayload.self, purpose: .fileOffer) { offer, key in
+            offered(offer, from: envelope.sourceDeviceId, key: key)
         }
-        // A pause is local: a remote sender may still attempt delivery and receives 401.
-        guard await pairedStore.isConnected(envelope.sourceDeviceId) else {
-            return .json(401, ["status": "paused"])
-        }
-        guard let opened = try? envelope.openStamped(FileOfferPayload.self, purpose: .fileOffer, recipientDeviceId: localDeviceId, pairKey: key) else {
-            return .json(401, ["status": "unpaired"])
-        }
-        if let rejection = await replayRejection(envelope, sentAt: opened.sentAt) { return rejection }
-        let offer = opened.payload
+    }
+
+    private func offered(_ offer: FileOfferPayload, from deviceId: UUID, key: SymmetricKey) -> FileTransferResponse {
         guard isValidTransferId(offer.transferId) else {
             return .json(400, ["status": "invalidId"])
         }
@@ -169,7 +168,7 @@ public actor FileReceiver {
         if sessions[offer.transferId] != nil {
             return .json(409, ["status": "duplicate"])
         }
-        let activeForDevice = sessions.values.filter { $0.sourceDeviceId == envelope.sourceDeviceId }.count
+        let activeForDevice = sessions.values.filter { $0.sourceDeviceId == deviceId }.count
         guard activeForDevice < FileTransferConstants.maxSessionsPerDevice else {
             return .json(429, ["status": "tooManyTransfers"])
         }
@@ -190,7 +189,7 @@ public actor FileReceiver {
             sessions[offer.transferId] = Session(
                 offer: offer,
                 fileName: fileName,
-                sourceDeviceId: envelope.sourceDeviceId,
+                sourceDeviceId: deviceId,
                 fileKey: fileKey,
                 tempURL: tempURL,
                 handle: handle,
@@ -198,7 +197,12 @@ public actor FileReceiver {
                 lastActivity: now()
             )
             cancelledTransferIds[offer.transferId] = nil
-            emit(.started(transferId: offer.transferId, fileName: fileName, chunkCount: offer.chunkCount))
+            emit(.started(
+                transferId: offer.transferId,
+                fileName: fileName,
+                fileSize: offer.fileSize,
+                sourceDeviceId: deviceId
+            ))
             return .json(200, ["status": "ready"])
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
@@ -211,12 +215,7 @@ public actor FileReceiver {
     /// Chunks are unauthenticated at the HTTP layer (anyone who sees `X-Transfer-Id` can post
     /// one), so a rejected chunk never touches the session: it stays intact for the real sender.
     public func handleChunk(transferId: String, chunkIndex: Int, body: Data) -> FileTransferResponse {
-        if cancelledTransferIds[transferId] != nil {
-            return .json(410, ["status": "cancelled"])
-        }
-        guard var session = sessions[transferId] else {
-            return .json(404, ["status": "unknown"])
-        }
+        guard var session = sessions[transferId] else { return unknownTransfer(transferId) }
         guard chunkIndex >= 0, chunkIndex < session.offer.chunkCount else {
             return .json(400, ["status": "badIndex"])
         }
@@ -256,22 +255,15 @@ public actor FileReceiver {
     // MARK: - Finish
 
     public func handleFinish(envelope: ClipEnvelope) async -> FileTransferResponse {
-        guard envelope.v == ClipEnvelope.currentVersion else { return .upgradeRequired }
-        guard let key = try? await pairedStore.getKey(for: envelope.sourceDeviceId) else {
-            return .json(401, ["status": "unpaired"])
+        await respond(to: envelope, as: FileFinishPayload.self, purpose: .fileFinish) { finish, _ in
+            finished(finish.transferId, from: envelope.sourceDeviceId)
         }
-        guard await pairedStore.isConnected(envelope.sourceDeviceId) else {
-            return .json(401, ["status": "paused"])
-        }
-        guard let opened = try? envelope.openStamped(FileFinishPayload.self, purpose: .fileFinish, recipientDeviceId: localDeviceId, pairKey: key) else {
-            return .json(401, ["status": "unpaired"])
-        }
-        if let rejection = await replayRejection(envelope, sentAt: opened.sentAt) { return rejection }
-        let finish = opened.payload
+    }
+
+    private func finished(_ transferId: String, from deviceId: UUID) -> FileTransferResponse {
+        guard let session = sessions[transferId] else { return unknownTransfer(transferId) }
         // Another paired device must not learn of, or finish, this device's transfer.
-        guard let session = sessions[finish.transferId], session.sourceDeviceId == envelope.sourceDeviceId else {
-            return .json(404, ["status": "unknown"])
-        }
+        guard session.sourceDeviceId == deviceId else { return .json(404, ["status": "unknown"]) }
 
         guard session.receivedIndices.count == session.offer.chunkCount else {
             return .json(409, ["status": "incomplete"])
@@ -280,24 +272,24 @@ public actor FileReceiver {
         try? session.handle.close()
 
         guard let computedHash = try? ContentHasher.fileHash(contentsOf: session.tempURL) else {
-            destroy(finish.transferId, session: session)
-            emit(.failed(transferId: finish.transferId, reason: "hash read failed"))
+            destroy(transferId, session: session)
+            emit(.failed(transferId: transferId, reason: .notSaved))
             return .json(422, ["status": "error"])
         }
         guard computedHash == session.offer.fileHash else {
-            destroy(finish.transferId, session: session)
-            emit(.failed(transferId: finish.transferId, reason: "hash mismatch"))
+            destroy(transferId, session: session)
+            emit(.failed(transferId: transferId, reason: .damaged))
             return .json(422, ["status": "hashMismatch"])
         }
 
         do {
             let destination = try finalize(session: session)
-            sessions[finish.transferId] = nil
-            emit(.completed(transferId: finish.transferId, url: destination))
+            sessions[transferId] = nil
+            emit(.completed(transferId: transferId, url: destination))
             return .json(200, ["status": "complete", "fileName": destination.lastPathComponent])
         } catch {
-            destroy(finish.transferId, session: session)
-            emit(.failed(transferId: finish.transferId, reason: "finalize failed"))
+            destroy(transferId, session: session)
+            emit(.failed(transferId: transferId, reason: .notSaved))
             return .json(422, ["status": "error"])
         }
     }
@@ -305,26 +297,33 @@ public actor FileReceiver {
     // MARK: - Cancel
 
     public func handleCancel(envelope: ClipEnvelope) async -> FileTransferResponse {
-        guard envelope.v == ClipEnvelope.currentVersion else { return .upgradeRequired }
-        if let key = try? await pairedStore.getKey(for: envelope.sourceDeviceId) {
-            guard await pairedStore.isConnected(envelope.sourceDeviceId) else {
-                return .json(401, ["status": "paused"])
+        await respond(to: envelope, as: FileCancelPayload.self, purpose: .fileCancel) { cancel, _ in
+            if let session = sessions[cancel.transferId], session.sourceDeviceId != envelope.sourceDeviceId {
+                return .json(404, ["status": "unknown"])
             }
-            if let opened = try? envelope.openStamped(FileCancelPayload.self, purpose: .fileCancel, recipientDeviceId: localDeviceId, pairKey: key) {
-                if let rejection = await replayRejection(envelope, sentAt: opened.sentAt) { return rejection }
-                let cancel = opened.payload
-                if let session = sessions[cancel.transferId] {
-                    guard session.sourceDeviceId == envelope.sourceDeviceId else {
-                        return .json(404, ["status": "unknown"])
-                    }
-                    destroy(cancel.transferId, session: session)
-                    emit(.cancelled(transferId: cancel.transferId))
-                }
-                pruneCancelled()
-                cancelledTransferIds[cancel.transferId] = now()
-            }
+            self.cancel(cancel.transferId)
+            return .json(200, ["status": "cancelled"])
         }
-        return .json(200, ["status": "cancelled"])
+    }
+
+    /// Stops receiving one transfer from this side. The sender's next request is answered 410.
+    public func stopReceiving(transferId: String) {
+        guard sessions[transferId] != nil else { return }
+        cancel(transferId)
+    }
+
+    /// Stops receiving everything `deviceId` is sending.
+    public func stopReceiving(from deviceId: UUID) {
+        for (transferId, session) in sessions where session.sourceDeviceId == deviceId { cancel(transferId) }
+    }
+
+    private func cancel(_ transferId: String) {
+        if let session = sessions[transferId] {
+            destroy(transferId, session: session)
+            emit(.cancelled(transferId: transferId))
+        }
+        pruneCancelled()
+        cancelledTransferIds[transferId] = now()
     }
 
     // MARK: - Garbage collection
@@ -335,7 +334,7 @@ public actor FileReceiver {
         let cutoff = now().addingTimeInterval(-idleTimeout)
         for (transferId, session) in sessions where session.lastActivity < cutoff {
             destroy(transferId, session: session)
-            emit(.failed(transferId: transferId, reason: "idle timeout"))
+            emit(.failed(transferId: transferId, reason: .abandoned))
         }
         pruneCancelled()
     }
@@ -347,10 +346,37 @@ public actor FileReceiver {
 
     // MARK: - Internals
 
-    /// Runs only after a successful AEAD open, before any session change.
-    private func replayRejection(_ envelope: ClipEnvelope, sentAt: Date) async -> FileTransferResponse? {
-        let check = await replayGuard.check(sourceDeviceId: envelope.sourceDeviceId, nonce: envelope.nonce, sentAt: sentAt)
-        return FileTransferResponse.rejection(for: check)
+    /// Opens an envelope and answers it with `body`, or refuses it before anything changes: another
+    /// version, a device that is not paired or is paused, locked keys, a wrong key, or a replay.
+    private func respond<Payload: Decodable>(
+        to envelope: ClipEnvelope,
+        as type: Payload.Type,
+        purpose: EnvelopePurpose,
+        _ body: (Payload, SymmetricKey) -> FileTransferResponse
+    ) async -> FileTransferResponse {
+        let deviceId = envelope.sourceDeviceId
+        guard envelope.v == ClipEnvelope.currentVersion else { return .upgradeRequired }
+        let storedKey: SymmetricKey?
+        do { storedKey = try await pairedStore.getKey(for: deviceId) } catch { return .locked }
+        guard let key = storedKey else { return .json(401, ["status": "unpaired"]) }
+        // A pause is local: the other device may still try to send, and gets 401.
+        guard await pairedStore.isConnected(deviceId) else {
+            return .json(401, ["status": "paused"])
+        }
+        guard let opened = try? envelope.openStamped(type, purpose: purpose, recipientDeviceId: localDeviceId, pairKey: key) else {
+            return .json(401, ["status": "unpaired"])
+        }
+        let check = await replayGuard.check(sourceDeviceId: deviceId, nonce: envelope.nonce, sentAt: opened.sentAt)
+        if let rejection = FileTransferResponse.rejection(for: check) { return rejection }
+        var response = body(opened.payload, key)
+        response.authenticatedDeviceId = deviceId
+        return response
+    }
+
+    private func unknownTransfer(_ transferId: String) -> FileTransferResponse {
+        cancelledTransferIds[transferId] == nil
+            ? .json(404, ["status": "unknown"])
+            : .json(410, ["status": "cancelled"])
     }
 
     private func destroy(_ transferId: String, session: Session) {

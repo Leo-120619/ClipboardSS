@@ -1,5 +1,7 @@
 import ClipboardCore
+import dnssd
 import Foundation
+import Network
 import Testing
 @testable import ClipboardSS
 
@@ -82,34 +84,50 @@ struct PeerBrowserTests {
         #expect(peer == nil)
     }
 
-    @Test("retains last seen peers during browse-result grace period")
-    func retainsLastSeenPeersDuringGracePeriod() throws {
-        let peer = Peer(id: UUID(), name: "Android", host: "Android", port: 0)
-        let now = Date()
+    private let phone = Peer(id: UUID(), name: "Phone", host: "Phone", port: 0)
 
-        let peers = PeerBrowser.peersForPublish(
-            current: [],
-            lastSeen: [peer.id: (peer: peer, lastSeen: now.addingTimeInterval(-4))],
-            now: now,
-            gracePeriod: 10
-        )
+    @Test("a device stays for a grace period after its listing disappears, however long it was listed")
+    func keepsVanishedDeviceDuringGracePeriod() {
+        let browser = PeerBrowser(identityId: UUID(), gracePeriod: 10)
+        let listedAt = Date()
+        browser.update(listed: [phone], now: listedAt)
+        let vanishedAt = listedAt.addingTimeInterval(3_600)
 
-        #expect(peers == [peer])
+        browser.update(listed: [], now: vanishedAt)
+        #expect(browser.peers == [phone])
+        browser.update(listed: [], now: vanishedAt.addingTimeInterval(9))
+        #expect(browser.peers == [phone])
+        browser.update(listed: [], now: vanishedAt.addingTimeInterval(11))
+        #expect(browser.peers.isEmpty)
     }
 
-    @Test("drops stale peers after browse-result grace period")
-    func dropsStalePeersAfterGracePeriod() throws {
-        let peer = Peer(id: UUID(), name: "Android", host: "Android", port: 0)
-        let now = Date()
+    @Test("a device that stays away disappears without another change of the listings")
+    func dropsVanishedDeviceByItself() async throws {
+        let browser = PeerBrowser(identityId: UUID(), gracePeriod: 0.05)
+        browser.update(listed: [phone])
+        browser.update(listed: [])
+        #expect(browser.peers == [phone])
+        try await eventually { browser.peers.isEmpty }
+    }
 
-        let peers = PeerBrowser.peersForPublish(
-            current: [],
-            lastSeen: [peer.id: (peer: peer, lastSeen: now.addingTimeInterval(-12))],
-            now: now,
-            gracePeriod: 10
-        )
+    @Test("a device that is listed again stays, with what the new listing says")
+    func keepsDeviceThatComesBack() {
+        let browser = PeerBrowser(identityId: UUID(), gracePeriod: 10)
+        let start = Date()
+        let renamed = Peer(id: phone.id, name: "Pixel 9", host: "Pixel 9", port: 0)
+        browser.update(listed: [phone], now: start)
+        browser.update(listed: [], now: start)
+        browser.update(listed: [renamed], now: start.addingTimeInterval(1))
+        #expect(browser.peers == [renamed])
+        browser.update(listed: [renamed], now: start.addingTimeInterval(60))
+        #expect(browser.peers == [renamed])
+    }
 
-        #expect(peers.isEmpty)
+    @Test("only a denied local network permission counts as no access")
+    func recognisesDeniedPermission() {
+        #expect(PeerBrowser.isAccessDenied(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))))
+        #expect(!PeerBrowser.isAccessDenied(.dns(DNSServiceErrorType(kDNSServiceErr_ServiceNotRunning))))
+        #expect(!PeerBrowser.isAccessDenied(.posix(.ENETDOWN)))
     }
 }
 

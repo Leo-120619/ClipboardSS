@@ -190,6 +190,9 @@ public struct DeviceLinkTracker: Sendable {
         )
     }
 
+    /// Whether at least one check of the device has ended.
+    public func isChecked(_ id: UUID) -> Bool { outbound[id] != nil }
+
     public func isReachable(_ id: UUID) -> Bool { outbound[id]?.reachableSince != nil }
 
     public var reachableIds: Set<UUID> { Set(outbound.filter { $0.value.reachableSince != nil }.keys) }
@@ -237,44 +240,5 @@ public struct DeviceLinkTracker: Sendable {
         outbound = outbound.filter { pairedIds.contains($0.key) }
         bothSince = bothSince.filter { pairedIds.contains($0.key) }
         heard.formIntersection(pairedIds)
-    }
-}
-
-/// What the two directions of a paired link look like right now.
-public enum DeviceLinkState: Equatable, Sendable {
-    /// We reach it (valid pong) and it reaches us (recent authenticated request).
-    case twoWay
-    /// We reach it, but it has not checked in with us lately.
-    case sendOnly
-    /// It reaches us, but our pings to it get no valid pong.
-    case receiveOnly
-    case offline
-}
-
-public enum DeviceLink {
-    /// A device counts as reaching us while its last authenticated request is this recent
-    /// (three missed 5 s pings).
-    public static let inboundFreshness: TimeInterval = 15
-    /// How long the address a device last contacted us from is worth pinging.
-    public static let inboundHostLifetime: TimeInterval = 60
-
-    public static func state(outbound: Bool, inbound: Bool) -> DeviceLinkState {
-        switch (outbound, inbound) {
-        case (true, true): return .twoWay
-        case (true, false): return .sendOnly
-        case (false, true): return .receiveOnly
-        case (false, false): return .offline
-        }
-    }
-
-    /// The address a request came from, in a form worth pinging back: IPv4-mapped IPv6 is
-    /// unwrapped, and link-local IPv6 (useless without its interface scope) is dropped.
-    public static func nominableHost(_ remoteHost: String) -> String? {
-        var host = remoteHost.trimmingCharacters(in: .whitespaces)
-        if host.lowercased().hasPrefix("::ffff:") { host = String(host.dropFirst(7)) }
-        guard !host.isEmpty, !host.lowercased().hasPrefix("fe80"), host != "::1", !host.hasPrefix("127.") else {
-            return nil
-        }
-        return host
     }
 }

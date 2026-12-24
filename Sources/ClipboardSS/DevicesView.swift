@@ -1,452 +1,492 @@
-import SwiftUI
 import AppKit
 import ClipboardCore
+import SwiftUI
 
+/// The paired devices with their connection and what was last exchanged with each, then the recent
+/// activity. Adding a device takes the place of all that until it is done.
 struct DevicesView: View {
     @ObservedObject var model: AppModel
-    @ObservedObject var browser: PeerBrowser
-    @ObservedObject var coordinator: PairingCoordinator
+    @ObservedObject private var browser: PeerBrowser
+    @ObservedObject private var coordinator: PairingCoordinator
     @Environment(\.dismiss) private var dismiss
-    @State private var enteredCode = ""
-    @State private var selectedPeerId: UUID?
+    @State private var isAddingDevice: Bool
+    @State private var showsAllActivity = false
+    /// Stays set while the question closes, or its title would lose the name.
+    @State private var deviceToUnpair: PairedDevice?
+    @State private var isConfirmingUnpair = false
 
-    init(model: AppModel) {
+    private static let shortActivityCount = 8
+    private static let localNetworkSettings =
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")
+
+    init(model: AppModel, isAddingDevice: Bool = false) {
         self.model = model
         self.browser = model.peerBrowser
         self.coordinator = model.pairingCoordinator
+        _isAddingDevice = State(initialValue: isAddingDevice)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Devices")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button("Done") {
-                    dismiss()
-                }
-            }
-            .padding()
-
+            header
             Divider()
-
-            List {
-                Section("Pair a device") {
-                    if let comparison = coordinator.hostComparison {
-                        PairingComparisonView(
-                            localName: coordinator.identity.name,
-                            comparison: comparison,
-                            onConfirm: model.confirmHostedPairing,
-                            onCancel: model.cancelHostedPairing
-                        )
-                    } else if let comparison = coordinator.joinComparison {
-                        PairingComparisonView(
-                            localName: coordinator.identity.name,
-                            comparison: comparison,
-                            onConfirm: model.confirmJoin,
-                            onCancel: model.cancelJoin
-                        )
-                    } else if let code = coordinator.hostCode {
-                        Text("Enter this code on the other device:")
-                            .font(.caption)
-                        Text(code)
-                            .font(.system(size: 40, weight: .bold, design: .monospaced))
-                        Button("Stop") {
-                            model.stopHostingCode()
-                        }
-                    } else {
-                        Button("Show pairing code") {
-                            _ = model.showPairingCode()
-                        }
-                        Picker("Pair with", selection: $selectedPeerId) {
-                            Text("Choose a device").tag(UUID?.none)
-                            ForEach(joinablePeers, id: \.id) { peer in
-                                Text("\(peer.name) (\(peer.host))").tag(Optional(peer.id))
-                            }
-                        }
-                        HStack {
-                            Button(model.scanInProgress ? "Scanning…" : "Scan network") {
-                                model.scanForDevices()
-                            }
-                            .disabled(model.scanInProgress)
-                            Spacer()
-                        }
-                        HStack {
-                            TextField("6-digit code", text: $enteredCode)
-                                .onChange(of: enteredCode) { value in
-                                    let digits = value.filter(\.isNumber)
-                                    enteredCode = String(digits.prefix(6))
-                                }
-                            Button("Connect") {
-                                if let peer = selectedPeer {
-                                    model.joinWithCode(enteredCode, peer: peer)
-                                }
-                            }
-                            .disabled(enteredCode.count != 6 || selectedPeer == nil || model.joinInProgress)
-                        }
-                    }
-                }
-
-                Section("Paired Devices") {
-                    if model.pairedDevices.isEmpty {
-                        Text("No paired devices")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(model.pairedDevices, id: \.id) { device in
-                            PairedDeviceRow(device: device, model: model)
-                        }
-                    }
-                }
-
-                Section("Nearby Devices") {
-                    if browser.peers.isEmpty {
-                        Text("Searching for nearby devices...")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(browser.peers, id: \.id) { peer in
-                            DeviceRow(peer: peer, model: model)
-                        }
-                    }
-                }
-
-                if !model.transfers.isEmpty {
-                    Section("Transfers") {
-                        ForEach(model.transfers) { transfer in
-                            TransferRow(transfer: transfer, model: model)
-                        }
-                        Button("Clear finished") {
-                            model.clearFinishedTransfers()
-                        }
-                    }
-                }
-
-                if let error = model.lastError {
-                    Section {
-                        Text(error)
-                            .foregroundStyle(.red)
-                    }
-                }
-            }
-        }
-        .frame(width: 520, height: 540)
-    }
-
-    /// Devices the user can pick to pair with: discovered, not paired yet, and on protocol v2.
-    private var joinablePeers: [Peer] {
-        model.pairingCandidates.filter { peer in
-            !peer.needsUpdate && !model.pairedDevices.contains(where: { $0.id == peer.id })
-        }
-    }
-
-    private var selectedPeer: Peer? {
-        joinablePeers.first(where: { $0.id == selectedPeerId })
-    }
-}
-
-/// Both device names and the 6-digit number, with Confirm / Cancel.
-struct PairingComparisonView: View {
-    let localName: String
-    let comparison: PairingComparison
-    let onConfirm: () -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("\(localName) ↔ \(comparison.deviceName)")
-                .font(.headline)
-            Text("Check that \(comparison.deviceName) shows the same number:")
-                .font(.caption)
-            Text(comparison.confirmCode)
-                .font(.system(size: 48, weight: .bold, design: .monospaced))
-                .accessibilityLabel("Confirmation number \(comparison.confirmCode.map(String.init).joined(separator: " "))")
-            if comparison.localConfirmed {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Waiting for \(comparison.deviceName) to confirm…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            HStack {
-                Button("Cancel", role: .cancel, action: onCancel)
-                Button("Numbers match", action: onConfirm)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(comparison.localConfirmed)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-}
-
-struct DeviceRow: View {
-    let peer: Peer
-    @ObservedObject var model: AppModel
-    @State private var isPaired = false
-
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(peer.name)
-                    .font(.headline)
-                if peer.needsUpdate {
-                    Text("Needs update")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .help(ProtocolMismatch.updateOtherDeviceMessage)
-                } else if isPaired {
-                    Text("Paired")
-                        .font(.caption)
-                        .foregroundStyle(.green)
+            notices
+            ScrollView {
+                if isAddingDevice {
+                    AddDeviceView(model: model)
+                        .padding(20)
                 } else {
-                    Text(peer.host)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-
-            if isPaired {
-                Button("Unpair") {
-                    model.unpairDevice(peer.id)
-                    checkPairedStatus()
+                    // Keeps "3 min. ago" right while the page is open.
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        page(now: Date())
+                    }
                 }
             }
         }
-        .padding(.vertical, 4)
-        .onAppear {
-            checkPairedStatus()
+        .frame(width: 540, height: 600)
+        .onChange(of: model.justPairedDevice) { _, device in
+            if device != nil { isAddingDevice = false }
         }
-        .onChange(of: model.pairedDevices.count) { _ in
-            checkPairedStatus()
+        .alert("Unpair \(deviceToUnpair?.name ?? "")?", isPresented: $isConfirmingUnpair, presenting: deviceToUnpair) { device in
+            Button("Unpair", role: .destructive) {
+                Task { await model.unpairDevice(device.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { device in
+            Text("Nothing more is sent to it or received from it, and its activity is removed from the list. "
+                + "Unpair this Mac on \(device.name) too. To sync again, pair them again.")
         }
     }
 
-    private func checkPairedStatus() {
-        self.isPaired = model.pairedDevices.contains(where: { $0.id == peer.id })
+    private var header: some View {
+        HStack(spacing: 8) {
+            if isAddingDevice {
+                Button("Back", systemImage: "chevron.left") { isAddingDevice = false }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Back to Devices")
+            }
+            Text(isAddingDevice ? "Add a device" : "Devices")
+                .font(.title3.weight(.semibold))
+            Spacer()
+            Button("Done") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(16)
+    }
+
+    /// What the user has to know or decide now. It does not scroll, so that it is always in sight.
+    private var notices: some View {
+        VStack(spacing: 0) {
+            if let error = model.lastError {
+                Notice(message: error, symbol: "exclamationmark.triangle.fill", tone: .bad) {
+                    DismissButton { model.lastError = nil }
+                }
+            }
+            if let device = model.justPairedDevice {
+                Notice(message: "Paired with \(device.name).", symbol: "checkmark.circle.fill", tone: .good) {
+                    DismissButton { model.justPairedDevice = nil }
+                }
+            }
+            if browser.isAccessDenied {
+                Notice(
+                    message: "macOS does not let ClipboardSS use the local network. "
+                        + "Allow it in System Settings > Privacy & Security > Local Network.",
+                    symbol: "network.slash",
+                    tone: .warning
+                ) {
+                    Button("Open Settings") {
+                        if let url = Self.localNetworkSettings { NSWorkspace.shared.open(url) }
+                    }
+                }
+            }
+            if model.devicesSnapshot.devices.contains(where: { $0.status == .locked }) {
+                Notice(
+                    message: "Your paired devices are locked. Nothing is sent or received until you unlock them.",
+                    symbol: "lock.fill",
+                    tone: .warning
+                ) {
+                    Button("Unlock…") {
+                        Task { await model.unlockDevices() }
+                    }
+                }
+            }
+            if let comparison = coordinator.hostComparison {
+                PairingComparisonView(
+                    localName: coordinator.identity.name,
+                    comparison: comparison,
+                    onConfirm: model.confirmHostedPairing,
+                    onCancel: model.cancelHostedPairing
+                )
+                .padding(.top, 12)
+            } else if let comparison = coordinator.joinComparison {
+                PairingComparisonView(
+                    localName: coordinator.identity.name,
+                    comparison: comparison,
+                    onConfirm: model.confirmJoin,
+                    onCancel: model.cancelJoin
+                )
+                .padding(.top, 12)
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func page(now: Date) -> some View {
+        let snapshot = model.devicesSnapshot
+        let finished = snapshot.activity.filter { !$0.isActive }
+        return VStack(alignment: .leading, spacing: 24) {
+            thisMac
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle("Your devices") {
+                    if !snapshot.devices.isEmpty {
+                        Button("Add device", systemImage: "plus", action: addDevice)
+                    }
+                }
+                if snapshot.devices.isEmpty { noDevices }
+                ForEach(snapshot.devices) { device in
+                    DeviceCard(row: DeviceRow(device, now: now), model: model) {
+                        deviceToUnpair = device.device
+                        isConfirmingUnpair = true
+                    }
+                }
+            }
+            if !finished.isEmpty {
+                recentActivity(finished, now: now)
+            }
+        }
+        .padding(20)
+    }
+
+    private var thisMac: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("This Mac")
+                .foregroundStyle(.secondary)
+            Text(coordinator.identity.name)
+                .font(.headline)
+            Text(receiveNote)
+                .foregroundStyle(.secondary)
+        }
+        .card()
+        .accessibilityElement(children: .combine)
+    }
+
+    private var receiveNote: String {
+        guard model.receiveModeProvider() != .askEveryTime else {
+            return "You are asked where to save each file you receive."
+        }
+        let folder = FileManager.default.displayName(atPath: ReceiveSettings.resolvedDirectory().path)
+        return "Files you receive are saved to \(folder)."
+    }
+
+    private var noDevices: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "laptopcomputer.and.iphone")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text("No devices yet")
+                .font(.headline)
+            Text("Pair your phone or another computer to copy on one and paste on the other.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Add a device", action: addDevice)
+                .buttonStyle(.borderedProminent)
+                .padding(.top, 8)
+        }
+        .frame(maxWidth: .infinity)
+        .card()
+    }
+
+    private func recentActivity(_ entries: [DeviceActivity], now: Date) -> some View {
+        let shown = showsAllActivity ? entries : Array(entries.prefix(Self.shortActivityCount))
+        return VStack(alignment: .leading, spacing: 10) {
+            SectionTitle("Recent activity") {
+                Button("Clear") { model.clearActivity() }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(shown) { entry in
+                    if entry.id != shown.first?.id { Divider() }
+                    ActivityLine(row: ActivityRow(entry, now: now), showInFinder: model.revealInFinder)
+                }
+                if shown.count < entries.count {
+                    Divider()
+                    Button("Show all \(entries.count)") { showsAllActivity = true }
+                        .buttonStyle(.link)
+                }
+            }
+            .card()
+        }
+    }
+
+    private func addDevice() {
+        model.lastError = nil
+        model.justPairedDevice = nil
+        isAddingDevice = true
     }
 }
 
-struct PairedDeviceRow: View {
-    let device: PairedDevice
-    @ObservedObject var model: AppModel
-
-    private var isOnline: Bool {
-        model.isDeviceOnline(device.id)
-    }
-
-    private var isConnected: Bool {
-        AppModel.isDeviceConnectionActive(enabled: device.connected, online: isOnline)
-    }
-
-    private var needsUpdate: Bool {
-        model.deviceNeedsUpdate(device.id)
-    }
-
-    private var link: DeviceLinkState {
-        model.linkState(for: device.id)
-    }
-
-    private var statusText: String {
-        guard device.connected else { return isOnline ? "Paused" : "Paused · offline" }
-        switch link {
-        case .twoWay: return "Connected both ways"
-        case .sendOnly: return "Reachable · not hearing from it"
-        case .receiveOnly: return "One-way · can't reach it"
-        case .offline: return "Offline"
-        }
-    }
-
-    private var statusColor: Color {
-        guard device.connected else { return .secondary }
-        switch link {
-        case .twoWay: return .green
-        case .sendOnly, .receiveOnly: return .orange
-        case .offline: return Color.secondary.opacity(0.7)
-        }
-    }
-
-    private var statusHelp: String {
-        guard device.connected else { return "Paused on this Mac. Press Connect to sync again." }
-        switch link {
-        case .twoWay:
-            return "This Mac and \(device.name) each verified the other in the last few seconds."
-        case .sendOnly:
-            return "This Mac can reach \(device.name), but \(device.name) has not checked in with this Mac lately."
-        case .receiveOnly:
-            return "\(device.name) reaches this Mac, but this Mac's checks to \(device.name) get no answer."
-        case .offline:
-            return "Neither side has verified the other lately."
-        }
-    }
-
-    /// What to do about a one-way link; nil when there is nothing to fix.
-    private var statusHint: String? {
-        guard device.connected else { return nil }
-        switch link {
-        case .receiveOnly:
-            return "Clips copied here will not arrive on \(device.name). Keep ClipboardSS open on it and check it is on this Wi-Fi with no VPN."
-        case .sendOnly:
-            return "Clips from \(device.name) may not arrive here. Open ClipboardSS on it."
-        case .twoWay, .offline:
-            return nil
-        }
-    }
-
-    @ViewBuilder private var activityLine: some View {
-        let activity = model.clipActivity[device.id]
-        if let activity, activity.lastSentAt != nil || activity.lastReceivedAt != nil {
-            HStack(spacing: 4) {
-                if let sentAt = activity.lastSentAt {
-                    if let failure = activity.lastSendOutcome?.failureMessage {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                        Text("Last clip not delivered: \(failure)").foregroundStyle(.red)
-                    } else {
-                        Image(systemName: "arrow.up.circle.fill").foregroundStyle(.green)
-                        Text("Sent")
-                        Text(sentAt, style: .relative)
-                        Text("ago")
-                    }
-                }
-                if let receivedAt = activity.lastReceivedAt {
-                    if activity.lastSentAt != nil { Text("·") }
-                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.green)
-                    Text("Received")
-                    Text(receivedAt, style: .relative)
-                    Text("ago")
-                }
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-        } else {
-            Text("No clips exchanged since this Mac app started")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
-    }
+/// One paired device: its connection, what was last exchanged with it, files on their way, and what
+/// can be done about it.
+private struct DeviceCard: View {
+    let row: DeviceRow
+    let model: AppModel
+    let unpair: () -> Void
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(device.name)
-                    .font(.headline)
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 7, height: 7)
-                    Text(statusText)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(statusColor)
-                        .help(statusHelp)
-                    if let host = device.host {
-                        Text("· \(host)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if model.deviceClockSkewed(device.id) {
-                        Text("· Clock out of sync")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                            .help(ProtocolMismatch.clockOutOfSyncMessage(deviceNames: [device.name]))
-                    }
-                    if needsUpdate {
-                        Text("· Needs update")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                            .help(ProtocolMismatch.updateOtherDeviceMessage)
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    status
                 }
-                if let hint = statusHint {
-                    Text(hint)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                activityLine
+                .accessibilityElement(children: .combine)
+                Spacer()
+                menu
             }
-            Spacer()
-            Button(isConnected ? "Disconnect" : "Connect") {
-                model.setDeviceConnected(device.id, !isConnected)
+            // For locked devices the notice above says it once for all.
+            if let advice = row.advice, !row.needsUnlock {
+                Text(advice)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Button("Send File or Folder…") {
-                presentOpenPanel()
+            lastTimes
+            ForEach(row.transfers) { transfer in
+                TransferLine(row: transfer) { model.cancelTransfer(id: transfer.id) }
             }
-            .disabled(!isOnline || needsUpdate || model.resolvePeer(for: device.id) == nil)
-            Button("Unpair") {
-                model.unpairDevice(device.id)
-            }
+            if !row.needsUnlock { buttons }
         }
-        .padding(.vertical, 4)
+        .card()
     }
 
-    private func presentOpenPanel() {
+    private var status: some View {
+        HStack(spacing: 6) {
+            StatusDot(tone: row.tone)
+            Text("\(Text(row.statusLabel).fontWeight(.medium))\(Text(row.statusDetail).foregroundStyle(.secondary))")
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder private var lastTimes: some View {
+        if row.isUnused {
+            Text("Nothing sent or received yet")
+                .foregroundStyle(.secondary)
+        }
+        if row.lastSent != nil || row.lastReceived != nil {
+            HStack(spacing: 16) {
+                if let sent = row.lastSent { Label(sent, systemImage: "arrow.up") }
+                if let received = row.lastReceived { Label(received, systemImage: "arrow.down") }
+            }
+            .foregroundStyle(.secondary)
+        }
+        if let failure = row.lastFailure {
+            Label {
+                Text(failure)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.circle")
+                    .foregroundStyle(Tone.bad.color)
+            }
+        }
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 8) {
+            if row.canResume {
+                Button("Resume") { setPaused(false) }
+            } else if row.needsPairing {
+                Button("Unpair…", action: unpair)
+            } else {
+                if row.canSend {
+                    Button("Send file or folder…", action: chooseFiles)
+                }
+                if row.showsCheckAgain {
+                    Button("Check again") {
+                        Task { await model.checkDevice(row.snapshot.id) }
+                    }
+                    .disabled(!row.canCheckAgain)
+                }
+                Button("Pause") { setPaused(true) }
+            }
+        }
+    }
+
+    private var menu: some View {
+        Menu {
+            if let address = row.address { Text(address) }
+            Button("Unpair…", action: unpair)
+        } label: {
+            Label("More for \(row.name)", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("More for \(row.name)")
+    }
+
+    private func setPaused(_ paused: Bool) {
+        Task { await model.setDevicePaused(row.snapshot.id, paused) }
+    }
+
+    private func chooseFiles() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose what to send to \(row.name)."
         panel.prompt = "Send"
-        if panel.runModal() == .OK, let url = panel.url {
-            model.sendFile(url: url, to: device.id)
-        }
+        if panel.runModal() == .OK { model.sendFiles(panel.urls, to: row.snapshot.id) }
     }
 }
 
-struct TransferRow: View {
-    let transfer: FileTransferState
-    @ObservedObject var model: AppModel
+private struct TransferLine: View {
+    let row: TransferRow
+    let cancel: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Image(systemName: transfer.direction == .sending ? "arrow.up.circle" : "arrow.down.circle")
-                    .foregroundStyle(.secondary)
-                Text(transfer.fileName)
-                    .font(.subheadline)
+                Text(row.title)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                statusView
+                Text(row.progressText)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Button("Cancel", action: cancel)
+                    .controlSize(.small)
             }
-            if transfer.isActive {
-                ProgressView(value: transfer.progress)
+            if row.isStarting {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .accessibilityHidden(true)
+            } else {
+                ProgressView(value: row.progress)
+                    .accessibilityHidden(true)
             }
         }
-        .padding(.vertical, 2)
     }
+}
 
-    @ViewBuilder private var statusView: some View {
-        switch transfer.status {
-        case .inProgress:
-            if transfer.direction == .sending {
-                Button("Cancel") { model.cancelTransfer(id: transfer.id) }
-                    .buttonStyle(.borderless)
-            } else {
-                Text("\(Int(transfer.progress * 100))%")
-                    .font(.caption)
+private struct ActivityLine: View {
+    let row: ActivityRow
+    let showInFinder: (URL) -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: row.symbol)
+                .foregroundStyle(row.tone.color)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(row.summary)
                     .foregroundStyle(.secondary)
-            }
-        case .completed:
-            HStack(spacing: 8) {
-                Text("Done").font(.caption).foregroundStyle(.green)
-                if let url = transfer.destinationURL {
-                    Button("Reveal") { model.revealInFinder(url) }
-                        .buttonStyle(.borderless)
+                if let detail = row.detail {
+                    Text(detail)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let url = row.entry.savedURL {
+                    Button("Show in Finder") { showInFinder(url) }
+                        .buttonStyle(.link)
                 }
             }
-        case .unconfirmed:
-            Text("Sent, not confirmed")
-                .font(.caption)
+            Spacer(minLength: 0)
+            Text(row.time)
                 .foregroundStyle(.secondary)
-                .help(FileTransferState.unconfirmedMessage)
-        case let .failed(reason):
-            Text("Failed")
-                .font(.caption)
-                .foregroundStyle(.red)
-                .help(reason)
-        case .cancelled:
-            Text("Cancelled")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .fixedSize()
         }
+    }
+}
+
+/// A message above the page, with what can be done about it.
+private struct Notice<Action: View>: View {
+    let message: String
+    let symbol: String
+    let tone: Tone
+    @ViewBuilder let action: Action
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(tone.color)
+                .accessibilityHidden(true)
+            Text(message)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            action
+        }
+        .padding(12)
+        .background(tone.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.top, 12)
+    }
+}
+
+private struct DismissButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button("Dismiss", systemImage: "xmark", action: action)
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .help("Dismiss")
+    }
+}
+
+private struct SectionTitle<Action: View>: View {
+    let title: String
+    let action: Action
+
+    init(_ title: String, @ViewBuilder action: () -> Action) {
+        self.title = title
+        self.action = action()
+    }
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            action
+        }
+        .frame(minHeight: 24)
+    }
+}
+
+/// The colour that goes with a status; the words next to it say the same.
+struct StatusDot: View {
+    let tone: Tone
+
+    var body: some View {
+        Circle()
+            .fill(tone.color)
+            .frame(width: 8, height: 8)
+            .accessibilityHidden(true)
+    }
+}
+
+extension Tone {
+    var color: Color {
+        switch self {
+        case .muted: .secondary
+        case .good: .green
+        case .warning: .orange
+        case .bad: .red
+        }
+    }
+}
+
+extension View {
+    /// The filled box that groups what belongs together on the Devices page.
+    func card() -> some View {
+        padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 }

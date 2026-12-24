@@ -81,7 +81,8 @@ struct ClipCard: View {
             } label: {
                 sendIcon
             }
-            .help("Send to paired devices")
+            .help(sendHelp)
+            .accessibilityLabel(sendHelp)
 
             Button {
                 model.copy(clip)
@@ -124,12 +125,24 @@ struct ClipCard: View {
     /// The send button, showing for a moment how the last press ended.
     @ViewBuilder private var sendIcon: some View {
         switch model.clipSendFeedback[clip.id] {
-        case true?:
+        case .sending?:
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 28, height: 28)
+        case .sent?:
             actionIcon("checkmark", coachTarget: .pasteButton).foregroundStyle(.green)
-        case false?:
+        case .failed?:
             actionIcon("exclamationmark.triangle", coachTarget: .pasteButton).foregroundStyle(.orange)
         case nil:
-            actionIcon("arrow.turn.down.left", coachTarget: .pasteButton)
+            actionIcon("paperplane", coachTarget: .pasteButton)
+        }
+    }
+
+    private var sendHelp: String {
+        switch model.clipSendFeedback[clip.id] {
+        case .sending?: "Sending…"
+        case let .sent(message)?, let .failed(message)?: message
+        case nil: "Send to paired devices"
         }
     }
 
@@ -208,7 +221,7 @@ struct DemoClipCard: View {
 
     private var actions: some View {
         HStack(spacing: 6) {
-            demoActionIcon("arrow.turn.down.left", target: .pasteButton)
+            demoActionIcon("paperplane", target: .pasteButton)
             demoActionIcon("doc.on.doc", target: .copyButton)
             demoActionIcon("pin", target: .pinButton)
             demoActionIcon("trash", target: .deleteButton)

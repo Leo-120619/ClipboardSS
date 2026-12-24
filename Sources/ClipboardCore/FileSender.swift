@@ -4,21 +4,35 @@ import CryptoKit
 public enum FileSendError: Error, Equatable, LocalizedError {
     case notPaired
     case fileUnreadable
+    /// Stopped on this side.
     case cancelled
+    /// The peer answered 410: the transfer was stopped there.
+    case cancelledByReceiver(deviceName: String)
     /// The peer runs another wire protocol version (advertised, or answered 426).
     case peerNeedsUpdate
     /// The peer answered `400 {"status":"stale"}`: its clock disagrees with ours.
     case clockOutOfSync(deviceName: String)
-    case httpStatus(endpoint: String, statusCode: Int)
+    /// The peer answered with any other error; `status` is the one in its JSON body.
+    case refused(deviceName: String, statusCode: Int, status: String?)
+
+    /// Someone stopped it, here or on the other device; that is no failure.
+    public var isCancellation: Bool {
+        switch self {
+        case .cancelled, .cancelledByReceiver: return true
+        default: return false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
         case .notPaired: return "That device is not paired."
         case .fileUnreadable: return "The file could not be read."
         case .cancelled: return "The transfer was cancelled."
+        case let .cancelledByReceiver(deviceName): return "Cancelled on \(deviceName)."
         case .peerNeedsUpdate: return ProtocolMismatch.updateOtherDeviceMessage
         case let .clockOutOfSync(deviceName): return ProtocolMismatch.clockOutOfSyncMessage(deviceNames: [deviceName])
-        case let .httpStatus(endpoint, statusCode): return "\(endpoint) failed with HTTP \(statusCode)."
+        case let .refused(deviceName, statusCode, status):
+            return FileTransferFailure.refusal(statusCode: statusCode, status: status, deviceName: deviceName)
         }
     }
 }
@@ -49,13 +63,16 @@ public struct FileSender: Sendable {
     }
 
     /// - Parameters:
+    ///   - transferId: names the transfer on both devices; lowercase.
     ///   - progress: called with a value in 0...1 after each chunk (monotonic).
-    ///   - isCancelled: polled before each chunk; returning true aborts the transfer.
+    ///   - isCancelled: polled while hashing, before each chunk and before the finish; returning true
+    ///     aborts the transfer.
     @discardableResult
     public func sendFile(
         at url: URL,
         to peer: Peer,
         mimeType: String = "application/octet-stream",
+        transferId: String = UUID().uuidString.lowercased(),
         progress: (@Sendable (Double) -> Void)? = nil,
         isCancelled: (@Sendable () -> Bool)? = nil
     ) async throws -> FileSendOutcome {
@@ -75,12 +92,13 @@ public struct FileSender: Sendable {
 
         let fileHash: String
         do {
-            fileHash = try ContentHasher.fileHash(contentsOf: url)
+            fileHash = try ContentHasher.fileHash(contentsOf: url, isCancelled: isCancelled)
+        } catch is CancellationError {
+            throw FileSendError.cancelled
         } catch {
             throw FileSendError.fileUnreadable
         }
 
-        let transferId = UUID().uuidString.lowercased()
         let fileKey = FileTransferCrypto.deriveFileKey(pairKey: key, transferId: transferId)
 
         let offer = FileOfferPayload(
@@ -101,8 +119,6 @@ public struct FileSender: Sendable {
 
         // Chunks.
         do {
-            if isCancelled?() == true { throw FileSendError.cancelled }
-
             if chunkCount > 0 {
                 guard let handle = try? FileHandle(forReadingFrom: url) else {
                     throw FileSendError.fileUnreadable
@@ -112,7 +128,8 @@ public struct FileSender: Sendable {
                 for index in 0..<chunkCount {
                     if isCancelled?() == true { throw FileSendError.cancelled }
 
-                    let slice = (try? handle.read(upToCount: chunkSize)) ?? Data()
+                    let slice: Data
+                    do { slice = try handle.read(upToCount: chunkSize) ?? Data() } catch { throw FileSendError.fileUnreadable }
                     let sealed = try FileTransferCrypto.sealChunk(slice, fileKey: fileKey, index: UInt64(index))
                     try await post(
                         "/v1/file/chunk",
@@ -127,6 +144,9 @@ public struct FileSender: Sendable {
                     progress?(Double(index + 1) / Double(chunkCount))
                 }
             }
+
+            // Most files are a single chunk, so a cancel often comes while the last one is on its way.
+            if isCancelled?() == true { throw FileSendError.cancelled }
 
             // Finish. The receiver hashes the whole file before it answers.
             let finish = FileFinishPayload(transferId: transferId)
@@ -157,7 +177,7 @@ public struct FileSender: Sendable {
     private func bestEffortCancel(transferId: String, peer: Peer, key: SymmetricKey) async {
         guard let envelope = try? seal(FileCancelPayload(transferId: transferId), purpose: .fileCancel, to: peer, key: key),
               let body = try? encodeJSON(envelope) else { return }
-        _ = try? await post("/v1/file/cancel", body: body, contentType: "application/json", headers: [:], to: peer)
+        try? await post("/v1/file/cancel", body: body, contentType: "application/json", headers: [:], to: peer)
     }
 
     private func seal<T: Encodable>(_ payload: T, purpose: EnvelopePurpose, to peer: Peer, key: SymmetricKey) throws -> ClipEnvelope {
@@ -170,7 +190,6 @@ public struct FileSender: Sendable {
         )
     }
 
-    @discardableResult
     private func post(
         _ path: String,
         body: Data,
@@ -178,23 +197,21 @@ public struct FileSender: Sendable {
         headers: [String: String],
         to peer: Peer,
         timeout: TimeInterval = PeerTransportDefaults.requestTimeout
-    ) async throws -> HTTPResponse {
+    ) async throws {
         var allHeaders = headers
         allHeaders["Content-Type"] = contentType
         let request = HTTPRequest(method: "POST", path: path, headers: allHeaders, body: body)
         let requestData = HTTPCodec.encodeRequest(request, host: "\(peer.host):\(peer.port)")
         let responseData = try await transport.send(requestData, to: peer, timeout: timeout)
         let response = try HTTPCodec.parseResponse(responseData)
-        if response.statusCode == 426 {
-            throw FileSendError.peerNeedsUpdate
+        let status = ProtocolMismatch.responseStatus(response.body)
+        switch (response.statusCode, status ?? "") {
+        case (200, _): return
+        case (426, _): throw FileSendError.peerNeedsUpdate
+        case (400, "stale"): throw FileSendError.clockOutOfSync(deviceName: peer.name)
+        case (410, _): throw FileSendError.cancelledByReceiver(deviceName: peer.name)
+        default: throw FileSendError.refused(deviceName: peer.name, statusCode: response.statusCode, status: status)
         }
-        if response.statusCode == 400, ProtocolMismatch.responseStatus(response.body) == "stale" {
-            throw FileSendError.clockOutOfSync(deviceName: peer.name)
-        }
-        guard response.statusCode == 200 else {
-            throw FileSendError.httpStatus(endpoint: path, statusCode: response.statusCode)
-        }
-        return response
     }
 
     private func encodeJSON<T: Encodable>(_ value: T) throws -> Data {

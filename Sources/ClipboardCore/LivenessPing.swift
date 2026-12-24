@@ -146,9 +146,9 @@ public enum LivenessPing {
             return .status(400)
         }
         guard envelope.v == ClipEnvelope.currentVersion else { return .upgradeRequired }
-        guard let key = try? await pairedStore.getKey(for: envelope.sourceDeviceId) else {
-            return .status(401)
-        }
+        let storedKey: SymmetricKey?
+        do { storedKey = try await pairedStore.getKey(for: envelope.sourceDeviceId) } catch { return .locked }
+        guard let key = storedKey else { return .status(401) }
         guard let opened = try? envelope.openStamped(
             PingPayload.self,
             purpose: .ping,

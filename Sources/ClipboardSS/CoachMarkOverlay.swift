@@ -365,7 +365,7 @@ struct CoachMarkStep {
         CoachMarkStep(
             title: "Send to your devices",
             message: "Use this button to send the clip to your paired devices. The Devices page shows whether it arrived.",
-            systemImage: "arrow.turn.down.left",
+            systemImage: "paperplane",
             spotlightTarget: .pasteButton,
             shape: .circle,
             spotlightPadding: 12

@@ -31,6 +31,8 @@ public enum FileTransferFailure {
             return "There is not enough free space on \(deviceName)."
         case (429, _):
             return "\(deviceName) is already receiving several files. Try again when they finish."
+        case (503, "locked"):
+            return "Paired devices are locked on \(deviceName). Unlock them there, then send the file again."
         case (404, _):
             return "\(deviceName) stopped receiving the file. Send it again."
         case (400, "badSize"), (422, "hashMismatch"):

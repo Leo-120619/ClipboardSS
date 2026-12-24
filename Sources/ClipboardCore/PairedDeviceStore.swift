@@ -28,6 +28,15 @@ public protocol PairKeyStorage: Sendable {
     func storeKey(_ key: SymmetricKey, for deviceId: UUID) throws
     func getKey(for deviceId: UUID) throws -> SymmetricKey?
     func deleteKey(for deviceId: UUID) throws
+    /// The keys cannot be read until the user unlocks them. Answers at once, on any thread.
+    var needsUnlock: Bool { get }
+    /// Asks the user to unlock the keys, and returns once they have answered.
+    func unlock() throws
+}
+
+public extension PairKeyStorage {
+    var needsUnlock: Bool { false }
+    func unlock() throws {}
 }
 
 public actor PairedDeviceStore {
@@ -69,6 +78,7 @@ public actor PairedDeviceStore {
             // Re-pairing refreshes identity data but must not silently resume a paused device.
             var refreshed = device
             refreshed.connected = devices[index].connected
+            refreshed.host = device.host ?? devices[index].host
             devices[index] = refreshed
         } else {
             devices.append(device)
@@ -85,6 +95,12 @@ public actor PairedDeviceStore {
     public func getKey(for deviceId: UUID) throws -> SymmetricKey? {
         try keyStorage.getKey(for: deviceId)
     }
+
+    /// The keys of the paired devices cannot be read until the user unlocks them.
+    public nonisolated var needsUnlock: Bool { keyStorage.needsUnlock }
+
+    /// Asks the user to unlock the keys. Blocks until they have answered.
+    public nonisolated func unlock() throws { try keyStorage.unlock() }
 
     public func isConnected(_ deviceId: UUID) -> Bool {
         devices.first(where: { $0.id == deviceId })?.connected ?? false

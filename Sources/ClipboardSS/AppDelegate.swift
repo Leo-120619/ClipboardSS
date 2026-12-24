@@ -14,7 +14,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var clipboardMonitor: ClipboardMonitor?
     private var receivedFileNotifications: ReceivedFileNotificationService?
     private var lastCleanupError: String?
-    private var keyStorage: KeychainPairKeyStorage?
     private var unlockMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -42,11 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 id: Self.loadDeviceIdentityId(),
                 name: Host.current().localizedName ?? "Mac"
             )
-            let keyStorage = KeychainPairKeyStorage()
-            self.keyStorage = keyStorage
             let pairedStore = try PairedDeviceStore(
                 storageURL: store.storageDirectory.appendingPathComponent("paired-devices.json"),
-                keyStorage: keyStorage
+                keyStorage: KeychainPairKeyStorage()
             )
             let transport = NWPeerTransport()
             let pairingCoordinator = PairingCoordinator(
@@ -158,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
-            model.onShareNeedsAttention = { [weak windowController] in
+            model.onAttentionNeeded = { [weak windowController] in
                 NSApplication.shared.activate(ignoringOtherApps: true)
                 windowController?.show()
             }
@@ -212,6 +209,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotKeyManager?.stop()
         monitorTimer?.invalidate()
+        // When each device was last seen is not saved with every ping.
+        model?.saveActivity()
     }
 
     /// One timer tick. A failed capture (retried once by the monitor on the next tick)
@@ -283,20 +282,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        unlockMenuItem?.isHidden = !(keyStorage?.needsUnlock ?? false)
+        unlockMenuItem?.isHidden = !(model?.devicesAreLocked ?? false)
     }
 
     @objc private func unlockPairedDevices() {
-        guard let keyStorage else { return }
+        guard let model else { return }
         NSApplication.shared.activate(ignoringOtherApps: true)
-        // unlock() blocks on the Touch ID prompt; keep it off the main thread.
-        Task.detached(priority: .userInitiated) {
-            do {
-                try keyStorage.unlock()
-            } catch {
-                print("Unlocking paired device keys failed: \(error.localizedDescription)")
-            }
-        }
+        Task { await model.unlockDevices() }
     }
 
     @objc private func openClipboard() {

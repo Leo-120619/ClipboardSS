@@ -16,6 +16,7 @@ struct FileTransferFailureTests {
         (400, "writeFailed", "Mac could not save the file."),
         (404, "unknown", "Mac stopped receiving the file. Send it again."),
         (429, nil, "Mac is already receiving several files. Try again when they finish."),
+        (503, "locked", "Paired devices are locked on Mac. Unlock them there, then send the file again."),
         (500, nil, "Mac could not accept the file (error 500)."),
     ] as [(Int, String?, String)])
     func refusals(statusCode: Int, status: String?, expected: String) {
