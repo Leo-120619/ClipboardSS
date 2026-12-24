@@ -19,5 +19,6 @@
     <Compile Include="../../src/ClipboardSS.WinApp/Pairing/PairingCoordinator.cs" Link="PairingCoordinator.cs" />
     <Compile Include="../../src/ClipboardSS.WinApp/Win32/NativeInput.cs" Link="NativeInput.cs" />
     <Compile Include="../../src/ClipboardSS.WinApp/Win32/ClipboardReadOrder.cs" Link="ClipboardReadOrder.cs" />
+    <Compile Include="../../src/ClipboardSS.WinApp/Win32/ClipboardPrivacy.cs" Link="ClipboardPrivacy.cs" />
   </ItemGroup>
 </Project>

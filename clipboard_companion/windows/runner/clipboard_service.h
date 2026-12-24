@@ -7,13 +7,17 @@
 
 #include <windows.h>
 
+#include <array>
 #include <memory>
+#include <string>
+#include <vector>
 
 // Bridges the Win32 clipboard to Dart over the
 // "clipboard_companion/win_clipboard" method channel.
 //
 // Dart -> native methods:
 //   readClipboard -> {type: 'text'|'image', text?, bytes?, format: 'png'|'dib'} | null
+//     (null too when the source app marked the content private)
 //   writeText {text}
 //   writeImage {png: bytes, dib: bytes}
 // Native -> Dart: clipboardChanged (fired on WM_CLIPBOARDUPDATE).
@@ -37,8 +41,18 @@ class ClipboardService {
 
   bool OpenClipboardWithRetry();
 
+  // Whether the source app asked clipboard managers to leave the current
+  // content alone, as password managers do. The clipboard must be open. The WPF
+  // app applies the same rule in ClipboardPrivacy.cs.
+  bool IsClipboardPrivate() const;
+
   HWND window_;
   UINT png_format_;
+  // Any data in one of these formats means "not for clipboard monitors".
+  std::array<UINT, 2> exclusion_formats_;
+  // These hold a DWORD: zero means "keep out of the history" and "do not sync
+  // to other devices". This app does both, so either one excludes the content.
+  std::array<UINT, 2> permission_formats_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
 };
 

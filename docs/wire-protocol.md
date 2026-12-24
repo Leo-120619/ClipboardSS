@@ -550,9 +550,12 @@ ClipboardSS assumes a home or office LAN. It is not designed to run over the int
   history in SharedPreferences. Anyone with access to the user account can read them. Pair
   keys are stored separately: macOS Keychain; Flutter secure storage (Android Keystore, iOS
   Keychain, and on Windows AES-GCM files keyed from Credential Manager); Windows DPAPI.
-- **Sensitive clipboard items.** Only the Mac skips items the source app marks concealed,
-  transient or auto-generated (`org.nspasteboard.ConcealedType` and related types, as password
-  managers set them). Flutter and Windows capture and sync whatever is on the clipboard.
+- **Unmarked secrets.** Content the source app marks private is neither stored nor sent: the Mac
+  skips `org.nspasteboard.ConcealedType` and related types; both Windows apps skip anything
+  carrying `ExcludeClipboardContentFromMonitorProcessing` or `Clipboard Viewer Ignore`, or a zero
+  `CanIncludeInClipboardHistory` or `CanUploadToCloudClipboard`. Password managers set these, but
+  a secret copied from an app that does not is captured and synced like any other text. The phone
+  apps never capture on their own; a clip leaves a phone only when the user sends it.
 
 **Accepted LAN denial-of-service vectors** (an attacker on the LAN can disrupt, not read):
 

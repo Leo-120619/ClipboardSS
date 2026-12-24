@@ -46,6 +46,29 @@ bool ReadGlobalBytes(HANDLE handle, std::vector<uint8_t>* out) {
   return true;
 }
 
+// CF_UNICODETEXT |bytes| (the whole global block) up to the first NUL. Another
+// process owns the block, so a missing terminator must end the text at the end
+// of the block rather than being read past.
+std::wstring DecodeUnicodeText(const std::vector<uint8_t>& bytes) {
+  std::wstring text(bytes.size() / sizeof(wchar_t), L'\0');
+  memcpy(text.data(), bytes.data(), text.size() * sizeof(wchar_t));
+  size_t terminator = text.find(L'\0');
+  if (terminator != std::wstring::npos) {
+    text.resize(terminator);
+  }
+  return text;
+}
+
+// Reads clipboard |format| into |out|. The clipboard must be open. Returns
+// false when the format is missing, unreadable or empty.
+bool ReadClipboardFormat(UINT format, std::vector<uint8_t>* out) {
+  if (format == 0 || !::IsClipboardFormatAvailable(format)) {
+    return false;
+  }
+  HANDLE handle = ::GetClipboardData(format);
+  return handle != nullptr && ReadGlobalBytes(handle, out) && !out->empty();
+}
+
 // Allocates an HGLOBAL holding |bytes| for SetClipboardData. Returns nullptr
 // on failure; ownership passes to the clipboard on success.
 HGLOBAL AllocGlobalBytes(const void* bytes, size_t size) {
@@ -77,7 +100,14 @@ const std::vector<uint8_t>* ByteArgument(const flutter::EncodableMap& args,
 ClipboardService::ClipboardService(flutter::BinaryMessenger* messenger,
                                    HWND window)
     : window_(window),
-      png_format_(::RegisterClipboardFormatW(L"PNG")) {
+      png_format_(::RegisterClipboardFormatW(L"PNG")),
+      exclusion_formats_{
+          ::RegisterClipboardFormatW(
+              L"ExcludeClipboardContentFromMonitorProcessing"),
+          ::RegisterClipboardFormatW(L"Clipboard Viewer Ignore")},
+      permission_formats_{
+          ::RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"),
+          ::RegisterClipboardFormatW(L"CanUploadToCloudClipboard")} {
   channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       messenger, "clipboard_companion/win_clipboard",
       &flutter::StandardMethodCodec::GetInstance());
@@ -156,52 +186,59 @@ bool ClipboardService::OpenClipboardWithRetry() {
   return false;
 }
 
+bool ClipboardService::IsClipboardPrivate() const {
+  for (UINT format : exclusion_formats_) {
+    if (format != 0 && ::IsClipboardFormatAvailable(format)) {
+      return true;
+    }
+  }
+  for (UINT format : permission_formats_) {
+    if (format == 0 || !::IsClipboardFormatAvailable(format)) {
+      continue;
+    }
+    // A flag that cannot be read counts as "no": the source app did mark this
+    // content.
+    std::vector<uint8_t> bytes;
+    DWORD permitted = 0;
+    if (ReadClipboardFormat(format, &bytes) && bytes.size() >= sizeof(DWORD)) {
+      memcpy(&permitted, bytes.data(), sizeof(DWORD));
+    }
+    if (permitted == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 flutter::EncodableValue ClipboardService::ReadClipboard() {
   if (!OpenClipboardWithRetry()) {
     return flutter::EncodableValue();
   }
 
   flutter::EncodableValue value;
-
-  if (png_format_ != 0 && ::IsClipboardFormatAvailable(png_format_)) {
-    HANDLE handle = ::GetClipboardData(png_format_);
-    std::vector<uint8_t> bytes;
-    if (handle != nullptr && ReadGlobalBytes(handle, &bytes)) {
+  std::vector<uint8_t> bytes;
+  std::wstring text;
+  if (IsClipboardPrivate()) {
+    // Reported like an empty clipboard, so it is neither stored nor sent.
+  } else if (ReadClipboardFormat(CF_UNICODETEXT, &bytes) &&
+             !(text = DecodeUnicodeText(bytes)).empty()) {
+    // Text wins over images: apps such as Excel or Word put a rendered picture
+    // next to the text, and the text is what the user copied.
+    value = flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue("type"), flutter::EncodableValue("text")},
+        {flutter::EncodableValue("text"),
+         flutter::EncodableValue(WideToUtf8(text))},
+    });
+  } else {
+    const bool is_png = ReadClipboardFormat(png_format_, &bytes);
+    if (is_png || ReadClipboardFormat(CF_DIB, &bytes)) {
       value = flutter::EncodableValue(flutter::EncodableMap{
           {flutter::EncodableValue("type"), flutter::EncodableValue("image")},
-          {flutter::EncodableValue("format"), flutter::EncodableValue("png")},
+          {flutter::EncodableValue("format"),
+           flutter::EncodableValue(is_png ? "png" : "dib")},
           {flutter::EncodableValue("bytes"),
            flutter::EncodableValue(std::move(bytes))},
       });
-    }
-  }
-
-  if (value.IsNull() && ::IsClipboardFormatAvailable(CF_DIB)) {
-    HANDLE handle = ::GetClipboardData(CF_DIB);
-    std::vector<uint8_t> bytes;
-    if (handle != nullptr && ReadGlobalBytes(handle, &bytes)) {
-      value = flutter::EncodableValue(flutter::EncodableMap{
-          {flutter::EncodableValue("type"), flutter::EncodableValue("image")},
-          {flutter::EncodableValue("format"), flutter::EncodableValue("dib")},
-          {flutter::EncodableValue("bytes"),
-           flutter::EncodableValue(std::move(bytes))},
-      });
-    }
-  }
-
-  if (value.IsNull() && ::IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-    HANDLE handle = ::GetClipboardData(CF_UNICODETEXT);
-    if (handle != nullptr) {
-      const wchar_t* data = static_cast<const wchar_t*>(::GlobalLock(handle));
-      if (data != nullptr) {
-        std::string text = WideToUtf8(std::wstring(data));
-        ::GlobalUnlock(handle);
-        value = flutter::EncodableValue(flutter::EncodableMap{
-            {flutter::EncodableValue("type"), flutter::EncodableValue("text")},
-            {flutter::EncodableValue("text"),
-             flutter::EncodableValue(std::move(text))},
-        });
-      }
     }
   }
 

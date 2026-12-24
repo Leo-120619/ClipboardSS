@@ -40,3 +40,7 @@ ClipboardSS.Windows/.msix-staging/
 !*.xcworkspace/contents.xcworkspacedata
 *.xcuserstate
 xcuserdata/
+
+# Device logs and UI dumps pulled while debugging: they can hold personal data
+logcat*.txt
+window_dump*.xml

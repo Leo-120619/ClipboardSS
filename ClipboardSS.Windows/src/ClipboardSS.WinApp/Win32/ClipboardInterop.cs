@@ -11,6 +11,7 @@ public sealed class ClipboardInterop : IPasteboardClient, IDisposable
     private const int WmClipboardUpdate = 0x031d;
     private readonly HwndSource _messageWindow;
     private readonly uint _pngFormat;
+    private readonly IReadOnlyDictionary<string, uint> _privacyFormats;
     private bool _disposed;
 
     public ClipboardInterop()
@@ -26,19 +27,28 @@ public sealed class ClipboardInterop : IPasteboardClient, IDisposable
         if (!NativeMethods.AddClipboardFormatListener(_messageWindow.Handle))
             throw new Win32Exception(Marshal.GetLastWin32Error());
         _pngFormat = NativeMethods.RegisterClipboardFormat("PNG");
+        _privacyFormats = ClipboardPrivacy.PresenceFormats
+            .Concat(ClipboardPrivacy.PermissionFormats)
+            .ToDictionary(name => name, NativeMethods.RegisterClipboardFormat);
     }
 
     public event EventHandler? Changed;
 
     public long CurrentChangeCount() => NativeMethods.GetClipboardSequenceNumber();
 
+    /// <summary>The clipboard's text or image; empty when the source app marked it private.</summary>
     public ClipboardSnapshot ReadSnapshot()
     {
         OpenWithRetry();
         try
         {
+            if (ClipboardPrivacy.IsExcluded(
+                    name => IsAvailable(_privacyFormats[name]),
+                    name => ReadGlobalBytes(NativeMethods.GetClipboardData(_privacyFormats[name]))))
+                return new ClipboardSnapshot(null, null);
+
             uint[] probed = [NativeMethods.CfUnicodeText, _pngFormat, NativeMethods.CfDib];
-            var available = probed.Where(format => format != 0 && NativeMethods.IsClipboardFormatAvailable(format)).ToArray();
+            var available = probed.Where(IsAvailable).ToArray();
             foreach (var kind in ClipboardReadOrder.Candidates(available, _pngFormat))
             {
                 switch (kind)
@@ -132,6 +142,9 @@ public sealed class ClipboardInterop : IPasteboardClient, IDisposable
         if (message == WmClipboardUpdate) Changed?.Invoke(this, EventArgs.Empty);
         return IntPtr.Zero;
     }
+
+    private static bool IsAvailable(uint format) =>
+        format != 0 && NativeMethods.IsClipboardFormatAvailable(format);
 
     private void OpenWithRetry()
     {
