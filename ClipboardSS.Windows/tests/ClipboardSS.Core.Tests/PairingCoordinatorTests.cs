@@ -160,6 +160,9 @@ public sealed class PairingCoordinatorTests : IDisposable
     public async Task KeysAreNotStoredUntilBothConfirm()
     {
         var (initiator, initiatorStore, _) = NewInitiator();
+        var paired = new List<string>();
+        _coordinator.DevicePaired += device => paired.Add($"{device.Name} here");
+        initiator.DevicePaired += device => paired.Add($"{device.Name} there");
         var code = _coordinator.StartHosting();
 
         var comparison = await initiator.StartPairingAsync(TargetPeer, code, Token);
@@ -176,9 +179,11 @@ public sealed class PairingCoordinatorTests : IDisposable
         await WaitUntilConfirmIsHeldAsync();
         Assert.Empty(initiatorStore.Devices);
         Assert.Empty(_store.Devices);
+        Assert.Empty(paired);
 
         _coordinator.ConfirmHostedPairing();
         await confirming;
+        Assert.Equal(["Laptop here", "Windows there"], paired);
 
         var initiatorKey = Assert.IsType<byte[]>(initiatorStore.GetKey(_identity.Id));
         Assert.Equal(initiatorKey, _store.GetKey(InitiatorA));
@@ -294,6 +299,32 @@ public sealed class PairingCoordinatorTests : IDisposable
         for (var i = 0; i < 100 && _hostingChanges == beforeExpiry; i++) await Task.Delay(10, Token);
         Assert.True(_hostingChanges > beforeExpiry);
         Assert.Null(_coordinator.HostCode);
+    }
+
+    [Fact]
+    public void WhyJoiningFailedIsSaidInPlainWords()
+    {
+        InvalidOperationException[] known =
+        [
+            new PairingAlreadyPairedException(),
+            new PairingTimedOutException(),
+            new PairingNotAcceptedException(403),
+            new PairingWrongDeviceException(),
+        ];
+        Assert.All(known, exception => Assert.Equal(exception.Message, PairingCoordinator.JoinErrorMessage(exception)));
+        Assert.Equal(
+            "Could not reach that device. Make sure it is showing a code on the same Wi-Fi.",
+            PairingCoordinator.JoinErrorMessage(new IOException("connection refused")));
+    }
+
+    [Fact]
+    public void TheCodeSaysHowLongItWorks()
+    {
+        Assert.Null(_coordinator.HostCodeExpiry);
+        _coordinator.StartHosting();
+        Assert.Equal(_now.AddSeconds(180), _coordinator.HostCodeExpiry);
+        _coordinator.StopHosting();
+        Assert.Null(_coordinator.HostCodeExpiry);
     }
 
     [Fact]
@@ -432,7 +463,7 @@ public sealed class PairingCoordinatorTests : IDisposable
     private sealed class CoordinatorBackend(PairingCoordinator coordinator) : IClipServerBackend
     {
         public byte[]? GetPairKey(Guid deviceId) => null;
-        public ReceiveResult Receive(ClipPayload payload) => throw new InvalidOperationException();
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId) => throw new InvalidOperationException();
         public Task<PairStartResponse> HandlePairStartAsync(PairStartRequest request, string remoteHost, CancellationToken cancellationToken) =>
             coordinator.HandlePairStartAsync(request, remoteHost, cancellationToken);
         public Task<PairRevealOutcome> HandlePairRevealAsync(PairRevealRequest request, CancellationToken cancellationToken) =>

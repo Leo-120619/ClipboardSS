@@ -18,6 +18,9 @@ public sealed class FileReceiver : IDisposable
         public HashSet<int> Received { get; } = [];
         public long BytesReceived { get; set; }
         public DateTimeOffset LastActivity { get; set; } = now;
+        public FileTransferProgress Report(FileTransferStatus status, string? savedPath = null, string? error = null) =>
+            new(Offer.TransferId, SourceDeviceId, Offer.FileName, BytesReceived, Offer.FileSize,
+                FileTransferDirection.Receiving, status, savedPath, error);
     }
     private static readonly Regex TransferIdPattern = new("^[a-z0-9-]{1,64}$", RegexOptions.CultureInvariant);
     private readonly string _tempDirectory;
@@ -66,7 +69,7 @@ public sealed class FileReceiver : IDisposable
 
     private FileReceiveResult Offer(FileOfferPayload offer, byte[] pairKey, Guid sourceDeviceId, List<FileTransferProgress> events)
     {
-        CleanupExpiredLocked();
+        CleanupExpiredLocked(events);
         if (!TransferIdPattern.IsMatch(offer.TransferId)) return new(400, "invalidId");
         var id = Normalize(offer.TransferId);
         if (_sessions.ContainsKey(id)) return new(409, "duplicate");
@@ -83,8 +86,9 @@ public sealed class FileReceiver : IDisposable
         catch { stream.Dispose(); TryDelete(path); return new(400, "error"); }
         _cancelled.Remove(id);
         offer = offer with { TransferId = id, FileName = SafeName.File(offer.FileName) };
-        _sessions[id] = new(offer, sourceDeviceId, FileTransferCrypto.DeriveFileKey(pairKey, id), path, stream, _clock());
-        events.Add(new(id, offer.FileName, 0, offer.FileSize, FileTransferDirection.Receiving, FileTransferStatus.Active));
+        var session = new Session(offer, sourceDeviceId, FileTransferCrypto.DeriveFileKey(pairKey, id), path, stream, _clock());
+        _sessions[id] = session;
+        events.Add(session.Report(FileTransferStatus.Active));
         return new(200, "ready");
     }
 
@@ -97,8 +101,8 @@ public sealed class FileReceiver : IDisposable
 
     private async Task<FileReceiveResult> ChunkLockedAsync(string transferId, int index, byte[] body, List<FileTransferProgress> events, CancellationToken token)
     {
-        CleanupExpiredLocked(); var id = Normalize(transferId);
-        if (!_sessions.TryGetValue(id, out var session)) return _cancelled.ContainsKey(id) ? new(410, "cancelled") : new(404, "unknown");
+        CleanupExpiredLocked(events); var id = Normalize(transferId);
+        if (!_sessions.TryGetValue(id, out var session)) return UnknownTransfer(id);
         if (index < 0 || index >= session.Offer.ChunkCount) return new(400, "badIndex");
         byte[] plaintext;
         try { plaintext = FileTransferCrypto.OpenChunk(session.Key, index, body); }
@@ -115,7 +119,7 @@ public sealed class FileReceiver : IDisposable
             session.BytesReceived += expected;
         }
         session.LastActivity = _clock();
-        events.Add(new(id, session.Offer.FileName, session.BytesReceived, session.Offer.FileSize, FileTransferDirection.Receiving, FileTransferStatus.Active));
+        events.Add(session.Report(FileTransferStatus.Active));
         return new(200, "ok", session.Received.Count);
     }
 
@@ -124,9 +128,10 @@ public sealed class FileReceiver : IDisposable
 
     private async Task<FileReceiveResult> FinishLockedAsync(string transferId, Guid sourceDeviceId, List<FileTransferProgress> events, CancellationToken token)
     {
-        CleanupExpiredLocked(); var id = Normalize(transferId);
+        CleanupExpiredLocked(events); var id = Normalize(transferId);
+        if (!_sessions.TryGetValue(id, out var session)) return UnknownTransfer(id);
         // Another paired device must not learn of, or finish, this device's transfer.
-        if (!_sessions.TryGetValue(id, out var session) || session.SourceDeviceId != sourceDeviceId) return new(404, "unknown");
+        if (session.SourceDeviceId != sourceDeviceId) return new(404, "unknown");
         if (session.Received.Count != session.Offer.ChunkCount) return new(409, "incomplete");
         string destination;
         try
@@ -145,7 +150,7 @@ public sealed class FileReceiver : IDisposable
         catch (Exception) when (!token.IsCancellationRequested) { return FailLocked(id, session, 422, "error", events); }
         catch { FailLocked(id, session, 422, "error", events); throw; }
         _sessions.Remove(id);
-        events.Add(new(id, session.Offer.FileName, session.Offer.FileSize, session.Offer.FileSize, FileTransferDirection.Receiving, FileTransferStatus.Completed, destination));
+        events.Add(session.Report(FileTransferStatus.Completed, destination));
         return new(200, "complete", SavedPath: destination);
     }
 
@@ -154,33 +159,43 @@ public sealed class FileReceiver : IDisposable
 
     private FileReceiveResult Cancel(string transferId, Guid sourceDeviceId, List<FileTransferProgress> events)
     {
-        CleanupExpiredLocked(); var id = Normalize(transferId);
+        CleanupExpiredLocked(events); var id = Normalize(transferId);
         if (_sessions.TryGetValue(id, out var owned) && owned.SourceDeviceId != sourceDeviceId) return new(404, "unknown");
         _cancelled[id] = _clock();
-        if (_sessions.Remove(id, out var session)) { session.Stream.Dispose(); TryDelete(session.Path); events.Add(new(id, session.Offer.FileName, 0, session.Offer.FileSize, FileTransferDirection.Receiving, FileTransferStatus.Cancelled)); }
+        if (_sessions.Remove(id, out var session)) { session.Stream.Dispose(); TryDelete(session.Path); events.Add(session.Report(FileTransferStatus.Cancelled)); }
         return new(200, "cancelled");
     }
 
     /// <summary>
-    /// Stops receiving from this side: every transfer, or only those from <paramref name="fromDeviceId"/>.
-    /// The sender's next request is answered 410.
+    /// Stops receiving from this side: every transfer, only those from <paramref name="fromDeviceId"/>, or
+    /// only <paramref name="transferId"/>. The sender's next request is answered 410.
     /// </summary>
-    public Task StopReceivingAsync(Guid? fromDeviceId = null, CancellationToken token = default) =>
+    public Task StopReceivingAsync(Guid? fromDeviceId = null, string? transferId = null, CancellationToken token = default) =>
         UnderGateAsync(events =>
         {
             foreach (var (id, session) in _sessions
-                         .Where(pair => fromDeviceId is null || pair.Value.SourceDeviceId == fromDeviceId).ToArray())
+                         .Where(pair => fromDeviceId is null || pair.Value.SourceDeviceId == fromDeviceId)
+                         .Where(pair => transferId is null || pair.Key == Normalize(transferId)).ToArray())
                 Cancel(id, session.SourceDeviceId, events);
             return Task.FromResult(new FileReceiveResult(200, "cancelled"));
         }, token);
 
-    public async Task CleanupExpiredAsync(CancellationToken token = default) { await _gate.WaitAsync(token); try { CleanupExpiredLocked(); } finally { _gate.Release(); } }
-    private void CleanupExpiredLocked()
+    /// <summary>Drops transfers whose sender went quiet; also done on every request.</summary>
+    public Task CleanupExpiredAsync(CancellationToken token = default) =>
+        UnderGateAsync(events =>
+        {
+            CleanupExpiredLocked(events);
+            return Task.FromResult(new FileReceiveResult(200, "ok"));
+        }, token);
+
+    private void CleanupExpiredLocked(List<FileTransferProgress> events)
     {
-        foreach (var pair in _sessions.Where(p => _clock() - p.Value.LastActivity >= FileTransferConstants.SessionIdleTimeout).ToArray()) { pair.Value.Stream.Dispose(); TryDelete(pair.Value.Path); _sessions.Remove(pair.Key); }
+        foreach (var (id, session) in _sessions.Where(p => _clock() - p.Value.LastActivity >= FileTransferConstants.SessionIdleTimeout).ToArray())
+            FailLocked(id, session, 404, "idleTimeout", events);
         foreach (var pair in _cancelled.Where(p => _clock() - p.Value >= FileTransferConstants.CancelledRetention).ToArray()) _cancelled.Remove(pair.Key);
     }
-    private FileReceiveResult FailLocked(string id, Session session, int code, string status, List<FileTransferProgress> events) { session.Stream.Dispose(); TryDelete(session.Path); _sessions.Remove(id); events.Add(new(id, session.Offer.FileName, 0, session.Offer.FileSize, FileTransferDirection.Receiving, FileTransferStatus.Failed, Error: status)); return new(code, status); }
+    private FileReceiveResult UnknownTransfer(string id) => _cancelled.ContainsKey(id) ? new(410, "cancelled") : new(404, "unknown");
+    private FileReceiveResult FailLocked(string id, Session session, int code, string status, List<FileTransferProgress> events) { session.Stream.Dispose(); TryDelete(session.Path); _sessions.Remove(id); events.Add(session.Report(FileTransferStatus.Failed, error: status)); return new(code, status); }
 
     /// <summary>
     /// Runs <paramref name="body"/> under the transfer lock and raises the <see cref="TransferChanged"/>

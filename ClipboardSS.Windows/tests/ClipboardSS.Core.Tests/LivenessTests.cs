@@ -307,6 +307,45 @@ public sealed class LivenessTests
         Assert.Empty(table.Peers);
     }
 
+    // --- where clips are sent ---
+
+    [Fact]
+    public void ClipsGoToTheVerifiedHostNeverToAnAddressMdnsClaims()
+    {
+        var target = Assert.Single(DeviceLiveness.SendTargets(
+            [new PairedDevice(Device, "Mac", "10.0.0.9")],
+            [new Peer(Device, "Mac", "10.0.0.66", 51888)],
+            new HashSet<Guid>(),
+            new HashSet<Guid>()));
+
+        Assert.Equal("10.0.0.9", target.Host);
+        Assert.False(target.NeedsUpdate);
+    }
+
+    [Fact]
+    public void ClipsAreNotSentToPausedDevicesOrWhereNoHostIsKnown() =>
+        Assert.Empty(DeviceLiveness.SendTargets(
+            [new PairedDevice(Device, "Mac", "10.0.0.9", Connected: false), new PairedDevice(Local, "Phone", null)],
+            [new Peer(Device, "Mac", "10.0.0.9", 51888), new Peer(Local, "Phone", "10.0.0.3", 51888)],
+            new HashSet<Guid>(),
+            new HashSet<Guid>()));
+
+    [Fact]
+    public void AnOlderVersionIsBelievedOnlyUntilTheDeviceProvesOtherwise()
+    {
+        var claimed = new Peer(Device, "Mac", "10.0.0.66", 51888, 1);
+        var none = new HashSet<Guid>();
+        var self = new HashSet<Guid> { Device };
+
+        Assert.True(DeviceLiveness.NeedsUpdate(Device, [claimed], none, none));
+        // Anyone on the network can claim it over mDNS; a valid pong settles it.
+        Assert.False(DeviceLiveness.NeedsUpdate(Device, [claimed], none, self));
+        Assert.True(DeviceLiveness.NeedsUpdate(Device, [], self, none));
+        var device = new PairedDevice(Device, "Mac", "10.0.0.9");
+        Assert.True(Assert.Single(DeviceLiveness.SendTargets([device], [claimed], none, none)).NeedsUpdate);
+        Assert.False(Assert.Single(DeviceLiveness.SendTargets([device], [claimed], none, self)).NeedsUpdate);
+    }
+
     [Fact]
     public void MdnsRefreshExtendsTtlAndReplacesAddress()
     {
@@ -324,7 +363,7 @@ public sealed class LivenessTests
         public Dictionary<Guid, byte[]> Keys { get; } = [];
         public byte[]? GetPairKey(Guid deviceId) => Keys.GetValueOrDefault(deviceId);
         public bool IsConnected(Guid deviceId) => false; // a paused peer still answers liveness
-        public ReceiveResult Receive(ClipPayload payload) => throw new InvalidOperationException("not expected");
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId) => throw new InvalidOperationException("not expected");
         public Task<PairStartResponse> HandlePairStartAsync(PairStartRequest request, string remoteHost, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("not expected");
         public Task<PairConfirmOutcome> HandlePairConfirmAsync(PairConfirmRequest request, CancellationToken cancellationToken) =>

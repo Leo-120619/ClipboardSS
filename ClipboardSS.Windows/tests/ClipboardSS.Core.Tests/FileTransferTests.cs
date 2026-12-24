@@ -77,6 +77,37 @@ public sealed class FileTransferTests
     }
 
     [Fact]
+    public async Task ATransferItsSenderAbandonedIsReportedAsFailed()
+    {
+        using var temp = new TemporaryDirectory();
+        var now = DateTimeOffset.UtcNow;
+        using var receiver = NewReceiver(temp, clock: () => now);
+        var events = new List<FileTransferProgress>();
+        receiver.TransferChanged += events.Add;
+        await receiver.OfferAsync(SmallOffer("abandoned", [1, 2, 3]), PairKey, Peer);
+
+        now += TimeSpan.FromSeconds(60);
+        await receiver.CleanupExpiredAsync();
+
+        Assert.Equal((FileTransferStatus.Failed, "idleTimeout"), (events[^1].Status, events[^1].Error));
+    }
+
+    [Fact]
+    public async Task TheSenderOfAStoppedTransferLearnsItWasCancelledEvenAtTheEnd()
+    {
+        using var temp = new TemporaryDirectory();
+        using var receiver = NewReceiver(temp);
+        byte[] bytes = [1, 2, 3];
+        await receiver.OfferAsync(SmallOffer("stopped", bytes), PairKey, Peer);
+        await SendAllChunks(receiver, "stopped", bytes);
+
+        await receiver.StopReceivingAsync(Peer);
+
+        Assert.Equal(410, (await receiver.FinishAsync("stopped", Peer)).StatusCode);
+        Assert.Equal(404, (await receiver.FinishAsync("never-offered", Peer)).StatusCode);
+    }
+
+    [Fact]
     public async Task DisguisedFileNameIsCleanedOnScreenAndOnDisk()
     {
         using var temp = new TemporaryDirectory();
@@ -205,6 +236,25 @@ public sealed class FileTransferTests
         backend.Connected = true;
         Assert.Equal(200, (await Route(router, "/v1/file/finish", Seal(new FileFinishPayload("paused"), EnvelopePurpose.FileFinish))).StatusCode);
         backend.Receiver.Dispose();
+    }
+
+    [Fact]
+    public async Task ARefusedFileSaysWhetherItIsPausedOrUnpaired()
+    {
+        using var temp = new TemporaryDirectory();
+        using var receiver = NewReceiver(temp);
+        var backend = new ReceiverBackend(receiver);
+        var router = new ClipServerRouter(Identity, backend);
+        async Task<(int, string)> Offer()
+        {
+            var response = await Route(router, "/v1/file/offer", Seal(SmallOffer("refused", [1]), EnvelopePurpose.FileOffer));
+            return (response.StatusCode, System.Text.Encoding.UTF8.GetString(response.Body));
+        }
+
+        Assert.Equal((401, "{\"status\":\"unpaired\"}"), await Offer());
+        backend.Keys[Peer] = PairKey;
+        backend.Connected = false;
+        Assert.Equal((401, "{\"status\":\"paused\"}"), await Offer());
     }
 
     [Theory]
@@ -443,7 +493,7 @@ public sealed class FileTransferTests
         public bool Connected { get; set; } = true;
         public byte[]? GetPairKey(Guid deviceId) => Keys.GetValueOrDefault(deviceId);
         public bool IsConnected(Guid deviceId) => Connected;
-        public ReceiveResult Receive(ClipPayload payload) => throw new InvalidOperationException();
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId) => throw new InvalidOperationException();
         public Task<FileReceiveResult> HandleFileOfferAsync(FileOfferPayload offer, byte[] pairKey, Guid sourceDeviceId, CancellationToken cancellationToken) =>
             Receiver.OfferAsync(offer, pairKey, sourceDeviceId, cancellationToken);
         public Task<FileReceiveResult> HandleFileChunkAsync(string transferId, int chunkIndex, byte[] body, CancellationToken cancellationToken) =>

@@ -72,12 +72,26 @@ public sealed class SubnetSweeper(TimeSpan? timeout = null, int concurrency = 32
     }
 
     private static IEnumerable<string> GetLocalIpv4Addresses() =>
-        NetworkInterface.GetAllNetworkInterfaces()
+        Adapters()
             .Where(network => network.OperationalStatus == OperationalStatus.Up
                 && network.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-            .SelectMany(network => network.GetIPProperties().UnicastAddresses)
-            .Where(address => address.Address.AddressFamily == AddressFamily.InterNetwork)
-            .Select(address => address.Address.ToString());
+            .SelectMany(Addresses)
+            .Where(address => address.AddressFamily == AddressFamily.InterNetwork)
+            .Select(address => address.ToString());
+
+    // Windows can fail to list or describe adapters, for one while the network is changing. The sweep is one of
+    // several ways to find a device, so it makes do with the adapters it can read.
+    private static NetworkInterface[] Adapters()
+    {
+        try { return NetworkInterface.GetAllNetworkInterfaces(); }
+        catch (NetworkInformationException) { return []; }
+    }
+
+    private static IPAddress[] Addresses(NetworkInterface network)
+    {
+        try { return network.GetIPProperties().UnicastAddresses.Select(entry => entry.Address).ToArray(); }
+        catch (NetworkInformationException) { return []; }
+    }
 
     private async Task<Peer?> ProbeAsync(string host, CancellationToken cancellationToken)
     {

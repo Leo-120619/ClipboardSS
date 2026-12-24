@@ -13,20 +13,24 @@ public static class WireProtocol
         $"Clock out of sync with {string.Join(", ", deviceNames)}.";
 
     /// <summary>True for <c>400 {"status":"stale"}</c>: the peer's clock disagrees with ours.</summary>
-    public static bool IsStaleResponse(int statusCode, byte[] body)
+    public static bool IsStaleResponse(int statusCode, byte[] body) =>
+        statusCode == 400 && ResponseStatus(body) == "stale";
+
+    /// <summary>The <c>status</c> of a JSON response, or null when there is none.</summary>
+    public static string? ResponseStatus(byte[] body)
     {
-        if (statusCode != 400) return false;
         try
         {
             using var document = System.Text.Json.JsonDocument.Parse(body);
             return document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object &&
                 document.RootElement.TryGetProperty("status", out var status) &&
-                status.ValueKind == System.Text.Json.JsonValueKind.String &&
-                status.GetString() == "stale";
+                status.ValueKind == System.Text.Json.JsonValueKind.String
+                ? status.GetString()
+                : null;
         }
         catch (System.Text.Json.JsonException)
         {
-            return false;
+            return null;
         }
     }
 }

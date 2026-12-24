@@ -201,7 +201,7 @@ public sealed class SyncCoreTests
             new Peer(unpairedId, "Other", "10.0.0.4", 51888),
         ], TestContext.Current.CancellationToken);
 
-        Assert.Equal(new ClipSendResult(2, 1, 1, 0), result);
+        Assert.Equal([new ClipDelivery(pairedId, "Phone", ClipDeliveryOutcome.Delivered)], result);
         Assert.Single(transport.Requests);
         Assert.Equal("/v1/clip", HttpCodec.ParseRequest(transport.Requests[0].Data).Path);
 
@@ -210,8 +210,27 @@ public sealed class SyncCoreTests
             clip,
             [new Peer(pairedId, "Phone", "10.0.0.3", 51888)],
             TestContext.Current.CancellationToken);
-        Assert.Equal(1, result.FailureCount);
-        Assert.Equal(0, result.SuccessCount);
+        Assert.Equal([new ClipDelivery(pairedId, "Phone", ClipDeliveryOutcome.Refused, "HTTP 401")], result);
+
+        // Too large, not a readable image, or an error there: the device was reached.
+        foreach (var status in new[] { 413, 400, 500 })
+        {
+            transport.Response = HttpCodec.EncodeResponse(
+                new HttpResponse(status, new Dictionary<string, string>(), "Bad Request"u8.ToArray()));
+            result = await sender.BroadcastAsync(
+                clip,
+                [new Peer(pairedId, "Phone", "10.0.0.3", 51888)],
+                TestContext.Current.CancellationToken);
+            Assert.Equal([new ClipDelivery(pairedId, "Phone", ClipDeliveryOutcome.Rejected, $"HTTP {status}")], result);
+            Assert.Equal("Not sent to Phone. It could not be saved there.", ClipDelivery.Message(result));
+        }
+
+        transport.TimeOutPaths.Add("/v1/clip");
+        result = await sender.BroadcastAsync(
+            clip,
+            [new Peer(pairedId, "Phone", "10.0.0.3", 51888)],
+            TestContext.Current.CancellationToken);
+        Assert.Equal([new ClipDelivery(pairedId, "Phone", ClipDeliveryOutcome.Unreachable, "timed out")], result);
     }
 
     [Fact]
@@ -236,8 +255,7 @@ public sealed class SyncCoreTests
             new Peer(outdatedId, "Old", "10.0.0.4", 51888, ProtocolVersion: 1),
         ], TestContext.Current.CancellationToken);
 
-        Assert.Equal(1, result.SuccessCount);
-        Assert.Equal(1, result.NeedsUpdateCount);
+        Assert.Equal([ClipDeliveryOutcome.Delivered, ClipDeliveryOutcome.NeedsUpdate], result.Select(delivery => delivery.Outcome));
         var request = HttpCodec.ParseRequest(Assert.Single(transport.Requests).Data);
         var envelope = JsonSerializer.Deserialize<ClipEnvelope>(request.Body, WireJson.Options)!;
         Assert.Equal(2, envelope.V);
@@ -246,8 +264,25 @@ public sealed class SyncCoreTests
         transport.Response = HttpCodec.EncodeResponse(new HttpResponse(426, new Dictionary<string, string>(), []));
         result = await sender.BroadcastAsync(
             clip, [new Peer(currentId, "Phone", "10.0.0.3", 51888)], TestContext.Current.CancellationToken);
-        Assert.Equal(1, result.FailureCount);
-        Assert.Equal(1, result.NeedsUpdateCount);
+        Assert.Equal(ClipDeliveryOutcome.NeedsUpdate, Assert.Single(result).Outcome);
+    }
+
+    [Fact]
+    public void ASendIsSummedUpInWords()
+    {
+        static ClipDelivery To(string name, ClipDeliveryOutcome outcome) => new(Guid.NewGuid(), name, outcome);
+
+        Assert.Equal("Sent to A.", ClipDelivery.Message([To("A", ClipDeliveryOutcome.Delivered)]));
+        Assert.Equal(
+            "Sent to A, B and C. Not sent to D. The clocks are out of sync. Not sent to E and F. It could not be reached.",
+            ClipDelivery.Message([
+                To("E", ClipDeliveryOutcome.Unreachable),
+                To("A", ClipDeliveryOutcome.Delivered),
+                To("B", ClipDeliveryOutcome.Delivered),
+                To("D", ClipDeliveryOutcome.ClockOutOfSync),
+                To("C", ClipDeliveryOutcome.Delivered),
+                To("F", ClipDeliveryOutcome.Unreachable),
+            ]));
     }
 
     [Fact]
@@ -275,6 +310,51 @@ public sealed class SyncCoreTests
             file, new Peer(peerId, "Phone", "10.0.0.3", 51888),
             cancellationToken: TestContext.Current.CancellationToken));
     }
+
+    [Fact]
+    public async Task FileSenderSaysWhyAFileWasNotSent()
+    {
+        using var directory = new TemporaryDirectory();
+        var (sender, peer, transport) = FileSenderFixture(directory);
+        var file = System.IO.Path.Combine(directory.Path, "payload.bin");
+        await File.WriteAllBytesAsync(file, [1, 2, 3], TestContext.Current.CancellationToken);
+        async Task<string> Failure(string path)
+        {
+            var error = await Record.ExceptionAsync(() => sender.SendAsync(path, peer, cancellationToken: TestContext.Current.CancellationToken));
+            return FileTransferFailure.Sending(Assert.IsAssignableFrom<Exception>(error), peer.Name);
+        }
+
+        Assert.Equal("The file could not be read.", await Failure(System.IO.Path.Combine(directory.Path, "missing.bin")));
+
+        transport.Response = HttpCodec.EncodeResponse(new HttpResponse(400,
+            new Dictionary<string, string>(), Encoding.UTF8.GetBytes("{\"status\":\"tooLarge\"}")));
+        Assert.Equal("There is not enough free space on Phone.", await Failure(file));
+
+        transport.TimeOutPaths.Add("/v1/file/offer");
+        Assert.Equal("Phone did not answer in time. Send the file again.", await Failure(file));
+
+        transport.TimeOutPaths.Clear();
+        transport.Response = HttpCodec.EncodeResponse(new HttpResponse(410, new Dictionary<string, string>(), []));
+        var cancelled = await Assert.ThrowsAsync<FileSendCancelledByReceiverException>(() =>
+            sender.SendAsync(file, peer, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal("Cancelled on Phone.", cancelled.Message);
+    }
+
+    /// <summary>The same cases are in FileTransferFailureTests.swift and file_sender_test.dart.</summary>
+    [Theory]
+    [InlineData(401, "paused", "Sync is paused on Mac.")]
+    [InlineData(401, "unpaired", "Mac is no longer paired with this device. Unpair it here, then pair again.")]
+    [InlineData(401, null, "Mac refused it: sync is paused there, or it is no longer paired with this device.")]
+    [InlineData(400, "tooLarge", "There is not enough free space on Mac.")]
+    [InlineData(400, "badSize", "The file changed while it was being sent. Send it again.")]
+    [InlineData(422, "hashMismatch", "The file changed while it was being sent. Send it again.")]
+    [InlineData(422, "error", "Mac could not save the file.")]
+    [InlineData(400, "writeFailed", "Mac could not save the file.")]
+    [InlineData(404, "unknown", "Mac stopped receiving the file. Send it again.")]
+    [InlineData(429, null, "Mac is already receiving several files. Try again when they finish.")]
+    [InlineData(500, null, "Mac could not accept the file (error 500).")]
+    public void ARefusedFileIsExplained(int statusCode, string? status, string expected) =>
+        Assert.Equal(expected, FileTransferFailure.Refusal(statusCode, status, "Mac"));
 
     [Fact]
     public async Task FinishUsesExtendedTimeoutForLargeFile()
@@ -352,10 +432,7 @@ public sealed class SyncCoreTests
         var clipSender = new ClipSender(new DeviceIdentity(Guid.NewGuid(), "Windows"), pairedStore, transport, directory.Path);
         var clip = new ClipStore(directory.Path).AddText("hi");
         var result = await clipSender.BroadcastAsync(clip, [peer], TestContext.Current.CancellationToken);
-        Assert.Equal(1, result.FailureCount);
-        Assert.Equal(0, result.NeedsUpdateCount);
-        Assert.Equal(["Phone"], result.ClockOutOfSyncPeerNames);
-        Assert.Equal("Clock out of sync with Phone.", WireProtocol.ClockOutOfSyncMessage(result.ClockOutOfSyncPeerNames));
+        Assert.Equal(ClipDeliveryOutcome.ClockOutOfSync, Assert.Single(result).Outcome);
 
         var file = System.IO.Path.Combine(directory.Path, "payload.bin");
         await File.WriteAllBytesAsync(file, [1, 2, 3], TestContext.Current.CancellationToken);

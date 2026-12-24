@@ -12,34 +12,6 @@
         Background="{DynamicResource ApplicationBackgroundBrush}"
         AllowDrop="True" DragOver="Window_OnDragOver" Drop="Window_OnDrop">
     <ui:FluentWindow.Resources>
-        <Style x:Key="SegmentButton" TargetType="RadioButton">
-            <Setter Property="Height" Value="28" />
-            <Setter Property="MinWidth" Value="56" />
-            <Setter Property="Padding" Value="12,0" />
-            <Setter Property="FontSize" Value="13" />
-            <Setter Property="Cursor" Value="Hand" />
-            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
-            <Setter Property="Background" Value="Transparent" />
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="RadioButton">
-                        <Border x:Name="Chrome" CornerRadius="6" Background="{TemplateBinding Background}"
-                                Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                            </Trigger>
-                            <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource SegmentSelectedBrush}" />
-                                <Setter Property="FontWeight" Value="SemiBold" />
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
         <Style x:Key="HeaderButton" TargetType="ui:Button" BasedOn="{StaticResource {x:Type ui:Button}}">
             <Setter Property="Width" Value="40" />
             <Setter Property="Height" Value="30" />
@@ -63,7 +35,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <DockPanel VerticalAlignment="Center">
                     <Image Source="pack://application:,,,/Assets/Logo.png" Width="28" Height="28"
                            RenderOptions.BitmapScalingMode="HighQuality">
                         <Image.Clip>
@@ -73,9 +45,12 @@
                     <TextBlock Margin="10,0,0,0" Text="ClipboardSS" FontSize="18" FontWeight="SemiBold"
                                VerticalAlignment="Center"
                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                    <TextBlock x:Name="StatusText" Margin="10,2,0,0" FontSize="12" VerticalAlignment="Center"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                </StackPanel>
+                    <DockPanel x:Name="DevicesStatus" Margin="14,2,0,0" VerticalAlignment="Center">
+                        <Ellipse Width="8" Height="8" Margin="0,1,6,0" VerticalAlignment="Center" Style="{StaticResource ToneDot}" />
+                        <TextBlock Text="{Binding Text, Mode=OneWay}" FontSize="12" TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </DockPanel>
+                </DockPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal">
                     <ui:Button Style="{StaticResource HeaderButton}" ToolTip="Devices" Click="Devices_OnClick"
                                automation:AutomationProperties.Name="Devices">

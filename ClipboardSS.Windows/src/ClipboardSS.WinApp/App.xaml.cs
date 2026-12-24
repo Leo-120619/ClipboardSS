@@ -150,13 +150,19 @@ public partial class App : System.Windows.Application
         var pairing = new PairingCoordinator(identity, pairedStore, transport);
         var mdns = new MdnsService(identity);
         var sweeper = new SubnetSweeper();
-        var sender = new ClipSender(identity, pairedStore, transport, _settings.StorageDirectory);
-        var fileSender = new FileSender(identity, pairedStore, transport);
         var fileReceiver = new FileReceiver(Path.Combine(_settings.StorageDirectory, "Transfers"),
             () => ResolveReceiveDirectory(_settings.Current));
+        var devices = new DeviceManager(
+            pairedStore,
+            new ClipSender(identity, pairedStore, transport, _settings.StorageDirectory),
+            new FileSender(identity, pairedStore, transport),
+            fileReceiver,
+            new DeviceNetwork(mdns, sweeper, identity.Id),
+            Path.Combine(_settings.StorageDirectory, "activity.json"),
+            Path.Combine(Path.GetTempPath(), "ClipboardSS", "FolderStaging"));
         _receivedFileNotifications = new ReceivedFileNotificationService();
         _receivedFileNotifications.Initialize();
-        _model = new AppModel(store, _clipboard, pairing, sender, mdns, sweeper, fileSender, fileReceiver, _settings, _receivedFileNotifications);
+        _model = new AppModel(store, _clipboard, pairing, devices, fileReceiver, mdns, sweeper, _settings, _receivedFileNotifications);
         _shareCoordinator = new ShareActivationCoordinator(
             _model,
             () => _mainWindow,

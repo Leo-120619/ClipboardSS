@@ -80,7 +80,8 @@ public sealed class PairingCoordinator(
     public DeviceIdentity Identity { get; } = identity;
     public PairedDeviceStore PairedStore { get; } = pairedStore;
     public bool IsPairing { get; private set; }
-    public event EventHandler? PairedDevicesChanged;
+    /// <summary>A device was paired and stored, in either role. Raised on any thread.</summary>
+    public event Action<PairedDevice>? DevicePaired;
 
     /// <summary>
     /// Raised (on any thread) whenever the pairing state shown to the user changes: the hosted code
@@ -100,6 +101,9 @@ public sealed class PairingCoordinator(
             return code;
         }
     }
+
+    /// <summary>When <see cref="HostCode"/> stops working; null while there is none.</summary>
+    public DateTimeOffset? HostCodeExpiry { get { lock (_gate) return _hostCodeExpiry; } }
 
     /// <summary>The number to compare while this device is the target.</summary>
     public PairingComparison? HostComparison { get { lock (_gate) return _hostComparison; } }
@@ -313,8 +317,9 @@ public sealed class PairingCoordinator(
         }
         EndHostingIfCurrent(generation);
 
-        PairedStore.AddDevice(new PairedDevice(request.DeviceId, pending!.Name, pending.Host), pending.PairKey!);
-        PairedDevicesChanged?.Invoke(this, EventArgs.Empty);
+        var device = new PairedDevice(request.DeviceId, pending!.Name, pending.Host);
+        PairedStore.AddDevice(device, pending.PairKey!);
+        DevicePaired?.Invoke(device);
         return PairConfirmOutcome.Paired;
     }
 
@@ -360,6 +365,14 @@ public sealed class PairingCoordinator(
     }
 
     // Initiator
+
+    /// <summary>What to tell the user when <see cref="StartPairingAsync"/> or <see cref="ConfirmPairingAsync"/> failed.</summary>
+    public static string JoinErrorMessage(Exception exception) => exception switch
+    {
+        PairingAlreadyPairedException or PairingTimedOutException or PairingNotAcceptedException
+            or PairingWrongDeviceException => exception.Message,
+        _ => "Could not reach that device. Make sure it is showing a code on the same Wi-Fi.",
+    };
 
     /// <summary>
     /// Runs <c>/v1/pair/start</c> and <c>/v1/pair/reveal</c> against the one device the user chose and
@@ -464,8 +477,9 @@ public sealed class PairingCoordinator(
             switch (response.StatusCode)
             {
                 case 200:
-                    PairedStore.AddDevice(new PairedDevice(join.TargetId, join.TargetName, join.Peer.Host), join.PairKey);
-                    PairedDevicesChanged?.Invoke(this, EventArgs.Empty);
+                    var device = new PairedDevice(join.TargetId, join.TargetName, join.Peer.Host);
+                    PairedStore.AddDevice(device, join.PairKey);
+                    DevicePaired?.Invoke(device);
                     break;
                 case 409:
                     throw new PairingAlreadyPairedException();

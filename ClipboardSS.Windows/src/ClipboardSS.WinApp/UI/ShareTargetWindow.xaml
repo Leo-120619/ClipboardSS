@@ -14,24 +14,30 @@
                 <RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <TextBlock FontSize="24" FontWeight="SemiBold" Text="Choose a device" />
-            <TextBlock x:Name="FilesText" Grid.Row="1" Margin="0,8,0,16" TextWrapping="Wrap"
+            <TextBlock x:Name="FilesText" Grid.Row="1" Margin="0,8,0,16" TextWrapping="Wrap" MaxHeight="80" TextTrimming="CharacterEllipsis"
                        Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
             <StackPanel x:Name="EmptyPanel" Grid.Row="2" Margin="0,0,0,12" Visibility="Collapsed">
-                <TextBlock Text="No paired device is currently reachable." TextWrapping="Wrap" />
-                <ui:Button Margin="0,10,0,0" HorizontalAlignment="Left" Content="Pair or manage devices" Click="Pair_OnClick" />
+                <TextBlock Text="There is no device to send to. Add or resume one in Devices." TextWrapping="Wrap"
+                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                <ui:Button Margin="0,10,0,0" HorizontalAlignment="Left" Content="Open Devices" Click="Pair_OnClick" />
             </StackPanel>
-            <ListBox x:Name="TargetList" Grid.Row="3" Background="Transparent" BorderThickness="0">
-                <ListBox.ItemTemplate>
-                    <DataTemplate>
-                        <ui:Button Margin="0,0,0,8" Padding="14" HorizontalContentAlignment="Stretch"
-                                   Tag="{Binding Id}" Click="Target_OnClick">
-                            <StackPanel><TextBlock FontWeight="SemiBold" Text="{Binding Name}" />
-                                <TextBlock Margin="0,3,0,0" Text="{Binding Host}" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" /></StackPanel>
-                        </ui:Button>
-                    </DataTemplate>
-                </ListBox.ItemTemplate>
-            </ListBox>
+            <ScrollViewer Grid.Row="3" Margin="0,0,0,12" VerticalScrollBarVisibility="Auto" Focusable="False">
+                <ItemsControl x:Name="TargetList" Focusable="False">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <ui:Button Margin="0,0,0,8" Padding="14" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                       Tag="{Binding Id}" Click="Target_OnClick">
+                                <StackPanel>
+                                    <TextBlock FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="{Binding Name}" />
+                                    <TextBlock Margin="0,3,0,0" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"><Run
+                                        Style="{StaticResource ToneRun}" Text="{Binding StatusLabel, Mode=OneWay}" /><Run
+                                        Text="{Binding StatusDetail, Mode=OneWay}" /></TextBlock>
+                                </StackPanel>
+                            </ui:Button>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
             <ui:Button Grid.Row="4" HorizontalAlignment="Right" Content="Cancel" Click="Cancel_OnClick" />
         </Grid>
     </Grid>

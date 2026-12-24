@@ -9,7 +9,8 @@ namespace ClipboardSS.Core.Sync;
 
 /// <summary>
 /// Sends one file: offer, chunks, finish. Any failure after the offer sends a best-effort cancel,
-/// except a finish timeout (<see cref="FileSendOutcome.Unconfirmed"/>).
+/// except a finish timeout (<see cref="FileSendOutcome.Unconfirmed"/>). <see cref="FileTransferFailure"/>
+/// puts what it throws into words.
 /// </summary>
 public sealed class FileSender(DeviceIdentity identity, PairedDeviceStore pairedStore, IPeerTransport transport)
 {
@@ -20,9 +21,8 @@ public sealed class FileSender(DeviceIdentity identity, PairedDeviceStore paired
         if (peer.NeedsUpdate) throw new PeerNeedsUpdateException();
         transferId = (transferId ?? Guid.NewGuid().ToString("D")).ToLowerInvariant();
         var info = new FileInfo(path);
-        await using var hashStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var hash = await ContentHasher.FileHashAsync(hashStream, cancellationToken);
+        await using var hashStream = OpenRead(path, 128 * 1024);
+        var hash = await ReadingFileAsync(() => ContentHasher.FileHashAsync(hashStream, cancellationToken));
         var chunkCount = checked((int)((info.Length + FileTransferConstants.ChunkSize - 1) / FileTransferConstants.ChunkSize));
         var offer = new FileOfferPayload(transferId, info.Name, info.Length, "application/octet-stream", hash,
             FileTransferConstants.ChunkSize, chunkCount, DateTimeOffset.UtcNow, identity.Name);
@@ -30,13 +30,12 @@ public sealed class FileSender(DeviceIdentity identity, PairedDeviceStore paired
         {
             await SendControlAsync("/v1/file/offer", EnvelopePurpose.FileOffer, offer, peer, pairKey, cancellationToken);
             var key = FileTransferCrypto.DeriveFileKey(pairKey, transferId);
-            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-                FileTransferConstants.ChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using var stream = OpenRead(path, FileTransferConstants.ChunkSize);
             var buffer = new byte[FileTransferConstants.ChunkSize];
             long sent = 0;
             for (var index = 0; index < chunkCount; index++)
             {
-                var count = await ReadChunkAsync(stream, buffer, cancellationToken);
+                var count = await ReadingFileAsync(() => ReadChunkAsync(stream, buffer, cancellationToken));
                 var body = FileTransferCrypto.SealChunk(key, index, buffer.AsSpan(0, count));
                 await SendRequestAsync(new HttpRequest("POST", "/v1/file/chunk", new Dictionary<string, string>
                 {
@@ -44,7 +43,7 @@ public sealed class FileSender(DeviceIdentity identity, PairedDeviceStore paired
                     ["X-Chunk-Index"] = index.ToString(),
                 }, body), peer, cancellationToken);
                 sent += count;
-                progress?.Report(new(transferId, info.Name, sent, info.Length, FileTransferDirection.Sending, FileTransferStatus.Active));
+                progress?.Report(new(transferId, peer.Id, info.Name, sent, info.Length, FileTransferDirection.Sending, FileTransferStatus.Active));
             }
             // The receiver hashes the whole file before it answers.
             try
@@ -55,10 +54,10 @@ public sealed class FileSender(DeviceIdentity identity, PairedDeviceStore paired
             catch (TimeoutException)
             {
                 // The receiver may be finalizing: a cancel could delete a saved file.
-                progress?.Report(new(transferId, info.Name, info.Length, info.Length, FileTransferDirection.Sending, FileTransferStatus.Unconfirmed));
+                progress?.Report(new(transferId, peer.Id, info.Name, info.Length, info.Length, FileTransferDirection.Sending, FileTransferStatus.Unconfirmed));
                 return FileSendOutcome.Unconfirmed;
             }
-            progress?.Report(new(transferId, info.Name, info.Length, info.Length, FileTransferDirection.Sending, FileTransferStatus.Completed));
+            progress?.Report(new(transferId, peer.Id, info.Name, info.Length, info.Length, FileTransferDirection.Sending, FileTransferStatus.Completed));
             return FileSendOutcome.Delivered;
         }
         catch
@@ -84,8 +83,31 @@ public sealed class FileSender(DeviceIdentity identity, PairedDeviceStore paired
         var response = HttpCodec.ParseResponse(bytes);
         if (response.StatusCode == 426) throw new PeerNeedsUpdateException();
         if (WireProtocol.IsStaleResponse(response.StatusCode, response.Body)) throw new PeerClockOutOfSyncException(peer.Name);
-        if (response.StatusCode != 200) throw new HttpRequestException($"Peer returned HTTP {response.StatusCode}.");
+        if (response.StatusCode == 410) throw new FileSendCancelledByReceiverException(peer.Name);
+        if (response.StatusCode != 200)
+            throw new FileSendException(FileTransferFailure.Refusal(
+                response.StatusCode, WireProtocol.ResponseStatus(response.Body), peer.Name));
     }
+
+    private static FileStream OpenRead(string path, int bufferSize)
+    {
+        try
+        {
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        catch (Exception exception) when (IsFileError(exception)) { throw UnreadableFile(); }
+    }
+
+    /// <summary>Keeps a failure to read the file apart from a lost connection, which can throw the same types.</summary>
+    private static async Task<T> ReadingFileAsync<T>(Func<Task<T>> read)
+    {
+        try { return await read(); }
+        catch (Exception exception) when (IsFileError(exception)) { throw UnreadableFile(); }
+    }
+
+    private static bool IsFileError(Exception exception) => exception is IOException or UnauthorizedAccessException;
+    private static FileSendException UnreadableFile() => new("The file could not be read.");
 
     private static async Task<int> ReadChunkAsync(Stream stream, byte[] buffer, CancellationToken token)
     {

@@ -45,6 +45,8 @@ public enum FileSendOutcome
     /// </summary>
     Unconfirmed,
 }
-public sealed record FileTransferProgress(string TransferId, string FileName, long BytesTransferred,
+/// <param name="DeviceId">The other device.</param>
+/// <param name="Error">For a failed receive, the status the sender was answered, or "idleTimeout".</param>
+public sealed record FileTransferProgress(string TransferId, Guid DeviceId, string FileName, long BytesTransferred,
     long TotalBytes, FileTransferDirection Direction, FileTransferStatus Status,
     string? SavedPath = null, string? Error = null);

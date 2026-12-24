@@ -59,7 +59,8 @@ public sealed class ShareActivationCoordinator
 
             var deviceId = await ChooseTargetAsync(paths);
             if (deviceId is null) throw new OperationCanceledException("The share was cancelled.");
-            await _model.SendFilesAsync(paths, deviceId.Value);
+            if (await _model.Devices.SendFilesAsync(paths, deviceId.Value) is { } reason)
+                throw new InvalidOperationException(reason);
             operation.ReportCompleted();
         }
         catch (OperationCanceledException)
@@ -86,8 +87,8 @@ public sealed class ShareActivationCoordinator
 
     private async Task<Guid?> ChooseTargetAsync(IReadOnlyList<string> paths)
     {
-        var targets = AppModel.ComposeSendTargets(_model.VisiblePeers, _model.PairedDevices);
-        if (targets.Count == 1) return targets[0].Id;
+        var targets = ShareTargetWindow.Targets(_model.Devices.Snapshot());
+        if (targets.Count == 1) return targets[0].Device.Id;
 
         var picker = new ShareTargetWindow(_model, paths);
         var owner = _owner();

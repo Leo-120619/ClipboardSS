@@ -35,6 +35,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Closing += OnClosing;
         PreviewKeyDown += OnPreviewKeyDown;
         _model.StateChanged += (_, _) => Dispatcher.Invoke(RefreshView);
+        _model.DevicesChanged += (_, _) => RefreshDevicesStatus();
         _model.DevicesRequested += (_, _) => DevicesRequested?.Invoke(this, EventArgs.Empty);
         _model.PropertyChanged += (_, args) =>
         {
@@ -48,6 +49,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _pollTimer.Start();
         _initialized = true;
         RefreshView();
+        RefreshDevicesStatus();
     }
 
     public event EventHandler? DevicesRequested;
@@ -127,10 +129,16 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 foreach (var card in VisualChildren<ClipCardControl>(ClipList)) card.RefreshMetadata();
             }
         }
-        StatusText.Text = _model.IsSyncPaused ? "Sync paused" : string.Empty;
-        StatusText.ToolTip = $"{_model.Clips.Count} clips · {_model.PairedDevices.Count} paired";
         SearchPlaceholder.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
         RefreshError();
+    }
+
+    private void RefreshDevicesStatus()
+    {
+        var summary = DevicesSummary.For(_model.Devices.Snapshot());
+        DevicesStatus.DataContext = summary;
+        // The whole text, for when it does not fit.
+        DevicesStatus.ToolTip = summary.Text;
     }
 
     private void RefreshError()

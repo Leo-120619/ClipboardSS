@@ -241,7 +241,7 @@ public sealed class ReplayGuardTests
         public int CancelCount { get; private set; }
         public byte[]? GetPairKey(Guid deviceId) => Keys.GetValueOrDefault(deviceId);
 
-        public ReceiveResult Receive(ClipPayload payload)
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId)
         {
             ReceiveCount++;
             return new ReceiveResult(ReceiveStatus.Added, null);

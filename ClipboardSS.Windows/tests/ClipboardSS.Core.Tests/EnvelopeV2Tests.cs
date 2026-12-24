@@ -154,7 +154,7 @@ public sealed class EnvelopeV2Tests
         public bool Touched { get; private set; }
         public byte[]? GetPairKey(Guid deviceId) => Keys.GetValueOrDefault(deviceId);
 
-        public ReceiveResult Receive(ClipPayload payload)
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId)
         {
             Touched = true;
             throw new InvalidOperationException("not expected");

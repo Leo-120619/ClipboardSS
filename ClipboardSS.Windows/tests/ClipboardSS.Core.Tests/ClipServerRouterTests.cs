@@ -92,6 +92,59 @@ public sealed class ClipServerRouterTests
         Assert.Equal(401, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData("/v1/ping")]
+    [InlineData("/v1/clip")]
+    [InlineData("/v1/file/offer")]
+    [InlineData("/v1/file/chunk")]
+    [InlineData("/v1/file/finish")]
+    [InlineData("/v1/file/cancel")]
+    [InlineData("/v1/pair/start")]
+    [InlineData("/v1/pair/reveal")]
+    [InlineData("/v1/pair/confirm")]
+    public async Task OnlyPostReachesTheseRoutes(string path)
+    {
+        var router = new ClipServerRouter(Identity, new FakeBackend());
+        foreach (var method in new[] { "GET", "PUT", "OPTIONS" })
+        {
+            var response = await router.RouteAsync(Request(method, path), "host", TestContext.Current.CancellationToken);
+            Assert.Equal(404, response.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task ReportsContactFromADeviceOnlyOnceItProvedItself()
+    {
+        var backend = new FakeBackend();
+        var router = new ClipServerRouter(Identity, backend);
+        var sourceId = Guid.NewGuid();
+        var key = Enumerable.Repeat((byte)7, 32).ToArray();
+        backend.Keys[sourceId] = key;
+        async Task Post(string path, ClipEnvelope envelope) => await router.RouteAsync(
+            Request("POST", path, JsonSerializer.SerializeToUtf8Bytes(envelope, WireJson.Options)),
+            "192.168.0.9",
+            TestContext.Current.CancellationToken);
+        ClipEnvelope Seal<T>(T payload, EnvelopePurpose purpose) =>
+            EnvelopeCrypto.SealJson(payload, purpose, sourceId, Identity.Id, key);
+
+        var forged = EnvelopeCrypto.SealJson(new PingPayload(), EnvelopePurpose.Ping, sourceId, Identity.Id, new byte[32]);
+        await Post("/v1/ping", forged);
+        await Post("/v1/clip", forged);
+        await Post("/v1/file/finish", forged);
+        Assert.Empty(backend.Contacts);
+
+        var ping = Seal(new PingPayload(), EnvelopePurpose.Ping);
+        await Post("/v1/ping", ping);
+        await Post("/v1/ping", ping); // A replay proves nothing.
+        Assert.Equal([(sourceId, "192.168.0.9")], backend.Contacts);
+
+        await Post("/v1/clip", EnvelopeCrypto.Seal(TextPayload("hello"), EnvelopePurpose.Clip, sourceId, Identity.Id, key));
+        await Post("/v1/file/finish", Seal(new FileFinishPayload("transfer"), EnvelopePurpose.FileFinish));
+        await Post("/v1/file/cancel", Seal(new FileCancelPayload("transfer"), EnvelopePurpose.FileCancel));
+        Assert.Equal(4, backend.Contacts.Count);
+        Assert.Equal(sourceId, backend.ClipSource);
+    }
+
     [Fact]
     public async Task PairRoutesUseExpectedStatusesAndCaptureRemoteHost()
     {
@@ -181,7 +234,14 @@ public sealed class ClipServerRouterTests
         public bool Connected { get; set; } = true;
         public byte[]? GetPairKey(Guid deviceId) => Keys.GetValueOrDefault(deviceId);
         public bool IsConnected(Guid deviceId) => Connected;
-        public ReceiveResult Receive(ClipPayload payload) => new(ReceiveStatus, null);
+        public List<(Guid DeviceId, string RemoteHost)> Contacts { get; } = [];
+        public void NoteContact(Guid deviceId, string remoteHost) => Contacts.Add((deviceId, remoteHost));
+        public Guid? ClipSource { get; private set; }
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId)
+        {
+            ClipSource = sourceDeviceId;
+            return new(ReceiveStatus, null);
+        }
 
         public Task<PairStartResponse> HandlePairStartAsync(
             PairStartRequest request,

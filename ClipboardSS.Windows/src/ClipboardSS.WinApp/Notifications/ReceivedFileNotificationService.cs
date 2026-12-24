@@ -7,7 +7,7 @@ namespace ClipboardSS.App.Notifications;
 public interface IReceivedFileNotificationService : IDisposable
 {
     void Initialize();
-    void ShowReceivedFile(string savedPath);
+    void ShowReceivedFile(string savedPath, string deviceName);
 }
 
 public sealed class ReceivedFileNotificationService : IReceivedFileNotificationService
@@ -25,13 +25,13 @@ public sealed class ReceivedFileNotificationService : IReceivedFileNotificationS
         catch { }
     }
 
-    public void ShowReceivedFile(string savedPath)
+    public void ShowReceivedFile(string savedPath, string deviceName)
     {
-        if (!_registered || string.IsNullOrWhiteSpace(savedPath)) return;
+        if (!_registered) return;
         try
         {
             var notification = new AppNotificationBuilder()
-                .AddText("File received")
+                .AddText($"File received from {deviceName}")
                 .AddText(Path.GetFileName(savedPath))
                 .AddArgument("path", savedPath)
                 .BuildNotification();

@@ -38,7 +38,13 @@ public interface IClipServerBackend
 {
     byte[]? GetPairKey(Guid deviceId);
     bool IsConnected(Guid deviceId) => true;
-    ReceiveResult Receive(ClipPayload payload);
+    /// <summary>
+    /// A paired device proved itself with a request from <paramref name="remoteHost"/>: it can reach us,
+    /// whether or not we can reach it.
+    /// </summary>
+    void NoteContact(Guid deviceId, string remoteHost) { }
+    /// <param name="sourceDeviceId">The envelope's authenticated sender.</param>
+    ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId);
     /// <param name="sourceDeviceId">The envelope's authenticated sender; it owns the session.</param>
     Task<FileReceiveResult> HandleFileOfferAsync(FileOfferPayload offer, byte[] pairKey, Guid sourceDeviceId, CancellationToken cancellationToken) =>
         Task.FromResult(new FileReceiveResult(404, "unsupported"));
@@ -84,14 +90,16 @@ public sealed class ClipServerRouter(DeviceIdentity identity, IClipServerBackend
             }, WireJson.Options);
             return JsonResponse(200, body);
         }
+        if (request.Method != "POST") return TextResponse(404, "Not Found");
 
-        if (request.Method == "POST" && request.Path == LivenessPing.Path)
+        if (request.Path == LivenessPing.Path)
         {
             try
             {
                 var envelope = JsonSerializer.Deserialize<ClipEnvelope>(request.Body, WireJson.Options)
                     ?? throw new JsonException("Missing envelope.");
                 var (statusCode, body) = LivenessPing.Respond(envelope, identity.Id, backend.GetPairKey, _replayGuard);
+                if (statusCode == 200) backend.NoteContact(envelope.SourceDeviceId, remoteHost);
                 return JsonResponse(statusCode, body);
             }
             catch (Exception) when (!cancellationToken.IsCancellationRequested)
@@ -117,7 +125,8 @@ public sealed class ClipServerRouter(DeviceIdentity identity, IClipServerBackend
 
                 var opened = EnvelopeCrypto.OpenStamped<ClipPayload>(envelope, EnvelopePurpose.Clip, identity.Id, key);
                 if (ReplayRejection(envelope, opened.SentAt) is { } rejected) return rejected;
-                var result = backend.Receive(opened.Payload);
+                backend.NoteContact(envelope.SourceDeviceId, remoteHost);
+                var result = backend.Receive(opened.Payload, envelope.SourceDeviceId);
                 var status = result.Status == ReceiveStatus.Duplicate ? "duplicate" : "ok";
                 return JsonResponse(200, Encoding.UTF8.GetBytes($"{{\"status\":\"{status}\"}}"));
             }
@@ -144,25 +153,28 @@ public sealed class ClipServerRouter(DeviceIdentity identity, IClipServerBackend
                     ?? throw new JsonException("Missing envelope.");
                 if (envelope.V != WireProtocol.Version) return UpgradeRequiredResponse();
                 var key = backend.GetPairKey(envelope.SourceDeviceId);
-                if (key is null) return TextResponse(401, "Unauthorized");
-                if (!backend.IsConnected(envelope.SourceDeviceId)) return TextResponse(401, "Unauthorized");
+                if (key is null) return JsonResponse(401, "{\"status\":\"unpaired\"}"u8.ToArray());
+                if (!backend.IsConnected(envelope.SourceDeviceId)) return JsonResponse(401, "{\"status\":\"paused\"}"u8.ToArray());
                 FileReceiveResult result;
                 if (request.Path == "/v1/file/offer")
                 {
                     var offer = EnvelopeCrypto.OpenStamped<FileOfferPayload>(envelope, EnvelopePurpose.FileOffer, identity.Id, key);
                     if (ReplayRejection(envelope, offer.SentAt) is { } rejected) return rejected;
+                    backend.NoteContact(envelope.SourceDeviceId, remoteHost);
                     result = await backend.HandleFileOfferAsync(offer.Payload, key, envelope.SourceDeviceId, cancellationToken);
                 }
                 else if (request.Path == "/v1/file/finish")
                 {
                     var finish = EnvelopeCrypto.OpenStamped<FileFinishPayload>(envelope, EnvelopePurpose.FileFinish, identity.Id, key);
                     if (ReplayRejection(envelope, finish.SentAt) is { } rejected) return rejected;
+                    backend.NoteContact(envelope.SourceDeviceId, remoteHost);
                     result = await backend.HandleFileFinishAsync(finish.Payload.TransferId, envelope.SourceDeviceId, cancellationToken);
                 }
                 else
                 {
                     var cancel = EnvelopeCrypto.OpenStamped<FileCancelPayload>(envelope, EnvelopePurpose.FileCancel, identity.Id, key);
                     if (ReplayRejection(envelope, cancel.SentAt) is { } rejected) return rejected;
+                    backend.NoteContact(envelope.SourceDeviceId, remoteHost);
                     result = await backend.HandleFileCancelAsync(cancel.Payload.TransferId, envelope.SourceDeviceId, cancellationToken);
                 }
                 return FileResponse(result);

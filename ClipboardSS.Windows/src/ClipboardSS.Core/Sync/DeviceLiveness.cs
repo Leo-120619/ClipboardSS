@@ -31,18 +31,21 @@ public sealed class LivenessReport
 /// </summary>
 public static class DeviceLiveness
 {
-    /// <summary>Hosts to ping for a device: its current mDNS address(es), then the stored one.</summary>
-    public static IReadOnlyList<string> CandidateHosts(PairedDevice device, IEnumerable<Peer> mdnsPeers)
-    {
-        var hosts = mdnsPeers
-            .Where(peer => peer.Id == device.Id && !string.IsNullOrWhiteSpace(peer.Host))
+    /// <summary>
+    /// Hosts to ping for a device: the address it contacted us from lately (<paramref name="recentHost"/>),
+    /// its current mDNS address(es), then the stored one.
+    /// </summary>
+    public static IReadOnlyList<string> CandidateHosts(
+        PairedDevice device, IEnumerable<Peer> mdnsPeers, string? recentHost = null) =>
+        mdnsPeers
+            .Where(peer => peer.Id == device.Id)
             .Select(peer => peer.Host)
+            .Prepend(recentHost)
+            .Append(device.Host)
+            .OfType<string>()
+            .Where(host => !string.IsNullOrWhiteSpace(host))
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (!string.IsNullOrWhiteSpace(device.Host) && !hosts.Contains(device.Host, StringComparer.OrdinalIgnoreCase))
-            hosts.Add(device.Host);
-        return hosts;
-    }
+            .ToArray();
 
     /// <summary>Pings <paramref name="hosts"/> in order and stops at the first valid pong.</summary>
     public static async Task<LivenessReport> VerifyAsync(
@@ -72,16 +75,17 @@ public static class DeviceLiveness
         return report;
     }
 
-    /// <summary>Pings every paired device concurrently, mDNS address first, then the stored one.</summary>
+    /// <summary>Pings every paired device concurrently, at its <see cref="CandidateHosts"/> in order.</summary>
     public static async Task<LivenessReport> ResolveAsync(
         IEnumerable<PairedDevice> devices,
         IEnumerable<Peer> mdnsPeers,
         Func<PairedDevice, string, CancellationToken, Task<PingOutcome>> ping,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyDictionary<Guid, string>? recentHosts = null)
     {
         var peers = mdnsPeers.ToArray();
-        var partials = await Task.WhenAll(devices.Select(device =>
-            VerifyAsync(device, CandidateHosts(device, peers), ping, cancellationToken)));
+        var partials = await Task.WhenAll(devices.Select(device => VerifyAsync(
+            device, CandidateHosts(device, peers, recentHosts?.GetValueOrDefault(device.Id)), ping, cancellationToken)));
         var report = new LivenessReport();
         foreach (var partial in partials) report.Merge(partial);
         return report;
@@ -96,6 +100,31 @@ public static class DeviceLiveness
                 updates[device.Id] = host;
         return updates;
     }
+
+    /// <summary>
+    /// Whether a device speaks an older wire protocol. An unauthenticated mDNS <c>v &lt; 2</c> counts only
+    /// while the device has not proved v2 with a valid pong (<paramref name="verifiedIds"/>), so a LAN
+    /// impostor cannot block a live device.
+    /// </summary>
+    public static bool NeedsUpdate(
+        Guid deviceId, IEnumerable<Peer> mdnsPeers, IReadOnlySet<Guid> outdatedIds, IReadOnlySet<Guid> verifiedIds) =>
+        outdatedIds.Contains(deviceId)
+        || (!verifiedIds.Contains(deviceId) && mdnsPeers.Any(peer => peer.Id == deviceId && peer.NeedsUpdate));
+
+    /// <summary>
+    /// Where to send a clip: every device that is not paused, at its stored host (the last one that answered
+    /// a valid pong), never at an address only mDNS claims.
+    /// </summary>
+    public static IReadOnlyList<Peer> SendTargets(
+        IEnumerable<PairedDevice> devices,
+        IReadOnlyCollection<Peer> mdnsPeers,
+        IReadOnlySet<Guid> outdatedIds,
+        IReadOnlySet<Guid> verifiedIds) =>
+        devices
+            .Where(device => device.Connected && !string.IsNullOrWhiteSpace(device.Host))
+            .Select(device => new Peer(device.Id, device.Name, device.Host!, 51888,
+                NeedsUpdate(device.Id, mdnsPeers, outdatedIds, verifiedIds) ? WireProtocol.Version - 1 : WireProtocol.Version))
+            .ToArray();
 
     /// <summary>
     /// Applies <paramref name="updates"/> through <paramref name="updateHost"/>. A storage error on one

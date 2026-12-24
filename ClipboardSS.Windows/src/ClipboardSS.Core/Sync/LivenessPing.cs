@@ -78,7 +78,7 @@ public static class LivenessPing
     {
         // 404: a v1 server has no ping route, so it is an older protocol, not "offline".
         if (statusCode is 426 or 404) return PingOutcome.UpgradeRequired;
-        if (statusCode == 400 && ResponseStatus(body) == "stale") return PingOutcome.ClockSkew;
+        if (WireProtocol.IsStaleResponse(statusCode, body)) return PingOutcome.ClockSkew;
         if (statusCode != 200) return PingOutcome.Unverified;
         try
         {
@@ -95,23 +95,6 @@ public static class LivenessPing
         catch (Exception exception) when (exception is JsonException or EnvelopeCryptoException or FormatException or ArgumentException)
         {
             return PingOutcome.Unverified;
-        }
-    }
-
-    private static string? ResponseStatus(byte[] body)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(body);
-            return document.RootElement.ValueKind == JsonValueKind.Object &&
-                document.RootElement.TryGetProperty("status", out var status) &&
-                status.ValueKind == JsonValueKind.String
-                ? status.GetString()
-                : null;
-        }
-        catch (JsonException)
-        {
-            return null;
         }
     }
 

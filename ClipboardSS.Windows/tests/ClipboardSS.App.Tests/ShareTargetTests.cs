@@ -1,6 +1,8 @@
 using System.Xml.Linq;
 using ClipboardSS.App;
+using ClipboardSS.App.UI;
 using ClipboardSS.Core.Models;
+using ClipboardSS.Core.Sync;
 
 namespace ClipboardSS.App.Tests;
 
@@ -41,30 +43,17 @@ public sealed class ShareTargetTests
     }
 
     [Fact]
-    public void ComposeSendTargetsExcludesPausedDevicesIncludingMdnsPeers()
+    public void AnOfflineDeviceCanBeChosenButNotAPausedOne()
     {
-        var connected = Guid.NewGuid();
-        var paused = Guid.NewGuid();
-        var targets = AppModel.ComposeSendTargets(
-            [new Peer(connected, "Phone", "10.0.0.2", 51888), new Peer(paused, "Tablet", "10.0.0.3", 51888)],
-            [new PairedDevice(connected, "Phone", "10.0.0.2"), new PairedDevice(paused, "Tablet", "10.0.0.3", Connected: false)]);
+        static DeviceSnapshot Device(string name, bool connected, DeviceStatus status) =>
+            new(new PairedDevice(Guid.NewGuid(), name, null, connected), status, false, false, null, new DeviceTimes(), []);
+        var snapshot = new DevicesSnapshot(
+            DateTimeOffset.UtcNow,
+            false,
+            [Device("Phone", true, DeviceStatus.Offline), Device("Tablet", false, DeviceStatus.Paused)],
+            []);
 
-        Assert.Single(targets);
-        Assert.Equal(connected, targets[0].Id);
-    }
-
-    [Fact]
-    public void ComposeSendTargetsStampsOutdatedStoredHostPeers()
-    {
-        var oldId = Guid.NewGuid();
-        var newId = Guid.NewGuid();
-        var targets = AppModel.ComposeSendTargets(
-            [],
-            [new PairedDevice(oldId, "Old", "10.0.0.30"), new PairedDevice(newId, "New", "10.0.0.31")],
-            new HashSet<Guid> { oldId });
-
-        Assert.True(targets.Single(peer => peer.Id == oldId).NeedsUpdate);
-        Assert.False(targets.Single(peer => peer.Id == newId).NeedsUpdate);
+        Assert.Equal("Phone", Assert.Single(ShareTargetWindow.Targets(snapshot)).Device.Name);
     }
 
     private static string FindRepositoryRoot()
