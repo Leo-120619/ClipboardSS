@@ -9,12 +9,19 @@ struct LivenessPingTests {
     private let device = UUID()
     private let key = SymmetricKey(size: .bits256)
 
-    /// A responder for `device` that knows `local` under `key`, answering over an in-memory "wire".
-    private func responder(guard replayGuard: ReplayGuard = ReplayGuard()) async throws -> @Sendable (Data) async throws -> Data {
-        let store = try await makePairedStore(peerId: local, key: key)
-        let deviceId = device
+    /// A device that knows `local` under `key`, answering over an in-memory "wire".
+    private func responder(
+        id: UUID? = nil,
+        key responderKey: SymmetricKey? = nil,
+        guard replayGuard: ReplayGuard = ReplayGuard()
+    ) async throws -> @Sendable (Data) async throws -> Data {
+        let store = try await makePairedStore(peerId: local, key: responderKey ?? key)
+        let deviceId = id ?? device
         return { requestData in
             let request = try HTTPCodec.parseRequest(requestData)
+            if request.method == "GET", request.path == "/v1/id" {
+                return Self.answer(200, #"{"deviceId":"\#(deviceId.uuidString)","deviceName":"Mac","v":2}"#)
+            }
             #expect(request.method == "POST")
             #expect(request.path == LivenessPing.path)
             let result = await LivenessPing.respond(
@@ -25,6 +32,10 @@ struct LivenessPingTests {
             )
             return HTTPCodec.encodeResponse(HTTPResponse(statusCode: result.statusCode, headers: [:], body: result.body))
         }
+    }
+
+    private static func answer(_ statusCode: Int, _ body: String) -> Data {
+        HTTPCodec.encodeResponse(HTTPResponse(statusCode: statusCode, headers: [:], body: Data(body.utf8)))
     }
 
     private func ping(expecting deviceId: UUID? = nil, key pingKey: SymmetricKey? = nil, now: Date = Date(),
@@ -74,18 +85,38 @@ struct LivenessPingTests {
         #expect(await ping(send: send) == .alive)
     }
 
-    @Test("an impostor answering for the device id without its key is not alive")
-    func impostorIsUnverified() async throws {
-        // The impostor knows the public device id, but not the pair key.
-        let impostorKey = SymmetricKey(size: .bits256)
-        let store = try await makePairedStore(peerId: local, key: impostorKey)
-        let deviceId = device
-        let outcome = await ping { data in
-            let request = try HTTPCodec.parseRequest(data)
-            let result = await LivenessPing.respond(body: request.body, localDeviceId: deviceId, pairedStore: store, replayGuard: ReplayGuard())
-            return HTTPCodec.encodeResponse(HTTPResponse(statusCode: result.statusCode, headers: [:], body: result.body))
+    @Test("a device without our pair key is not paired, and never alive")
+    func otherKeyIsNotPaired() async throws {
+        let otherKey = SymmetricKey(size: .bits256)
+        let unpaired = try await responder(key: otherKey)
+        #expect(await ping(send: unpaired) == .notPaired)
+        // Someone else at the device's old address has no pairing with us either, which says
+        // nothing about the device.
+        let stranger = try await responder(id: UUID(), key: otherKey)
+        #expect(await ping(send: stranger) == .unverified)
+        // Refuses, and does not say who it is.
+        let silent = Self.answer(401, "")
+        #expect(await ping { _ in silent } == .unverified)
+    }
+
+    @Test("a host says who it is")
+    func identify() async throws {
+        func identity(_ statusCode: Int, _ body: String) async -> Peer? {
+            let answer = Self.answer(statusCode, body)
+            return await LivenessPing.identify(host: "10.0.0.9") { _ in answer }
         }
-        #expect(outcome == .unverified)
+        let paired = try await responder()
+        let known = await LivenessPing.identify(host: "10.0.0.9", send: paired)
+        #expect(known == Peer(id: device, name: "Mac", host: "10.0.0.9", port: 51888))
+        let nobody = await LivenessPing.identify(host: "10.0.0.9") { _ in throw URLError(.cannotConnectToHost) }
+        #expect(nobody == nil)
+        #expect(await identity(200, "<html>A printer</html>") == nil)
+        #expect(await identity(200, "{}") == nil)
+        #expect(await identity(404, "") == nil)
+        let old = await identity(200, #"{"deviceId":"\#(device.uuidString)","deviceName":"Old"}"#)
+        #expect(old?.needsUpdate == true)
+        let unnamed = await identity(200, #"{"deviceId":"\#(device.uuidString)","v":2}"#)
+        #expect(unnamed?.name == "10.0.0.9")
     }
 
     @Test("a 200 that is not a pong, a 426 or a 400 stale is not alive")
@@ -96,7 +127,7 @@ struct LivenessPingTests {
         #expect(LivenessPing.evaluatePong(statusCode: 426, body: Data(), pingNonce: "AAAAAAAAAAAAAAAB",
                                           deviceId: device, localDeviceId: local, pairKey: key) == .upgradeRequired)
         #expect(LivenessPing.evaluatePong(statusCode: 401, body: Data(), pingNonce: "AAAAAAAAAAAAAAAB",
-                                          deviceId: device, localDeviceId: local, pairKey: key) == .unverified)
+                                          deviceId: device, localDeviceId: local, pairKey: key) == .notPaired)
         #expect(LivenessPing.evaluatePong(statusCode: 400, body: Data(#"{"status":"stale"}"#.utf8), pingNonce: "AAAAAAAAAAAAAAAB",
                                           deviceId: device, localDeviceId: local, pairKey: key) == .clockSkew)
         #expect(LivenessPing.evaluatePong(statusCode: 400, body: Data("Bad Request".utf8), pingNonce: "AAAAAAAAAAAAAAAB",

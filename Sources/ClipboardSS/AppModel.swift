@@ -680,7 +680,7 @@ final class AppModel: ObservableObject {
                 report.upgradeRequired.insert(device.id)
             case .clockSkew:
                 report.clockSkew.insert(device.id)
-            case .unverified:
+            case .unverified, .notPaired:
                 continue
             }
         }

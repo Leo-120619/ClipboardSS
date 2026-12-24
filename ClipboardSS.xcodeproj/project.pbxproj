@@ -22,6 +22,10 @@
 		2722AD2E0333C476D2829622 /* ClipSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E7DE024C191BB3EA9536A0A /* ClipSender.swift */; };
 		2877495711F95F62519CC71B /* ClipPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A9DF8AD904FC78534A2140D /* ClipPayload.swift */; };
 		32E9DC26D887A323BAE1B0E1 /* DeviceLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = C40268B50FABDB87D5937439 /* DeviceLink.swift */; };
+		606D8A491B5E26507FB778A6 /* DeviceRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8313B775A09841539325546 /* DeviceRows.swift */; };
+		1355D966BB81F2A178937619 /* FileTransferFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0524F5E84A38183B7FAF6B3 /* FileTransferFailure.swift */; };
+		AA0D3E655A617527051E9493 /* EventTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D93DD5BF022B0429B419CDC /* EventTime.swift */; };
+		98BAFE3F1960EBE8020DC804 /* DeviceActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E930C2F590ADB85F4B4F0E6A /* DeviceActivity.swift */; };
 		05616BAC7D3284593E3DEE28 /* SafeName.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97E7CADE3421345D4BFA26A5 /* SafeName.swift */; };
 		3535A6C4456C0EC3FA8C0C80 /* ClipReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F553C8BFA01C56CE3FE90FB /* ClipReceiver.swift */; };
 		35C54D0573ADB3032261C50A /* PairedDeviceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F09A68A0F0C2FEE628876BC /* PairedDeviceStore.swift */; };
@@ -160,6 +164,10 @@
 		C05EB26C97F57889DA50FF46 /* PairingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingSession.swift; sourceTree = "<group>"; };
 		C11D3B4155B034C9A150A66E /* FileReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileReceiver.swift; sourceTree = "<group>"; };
 		C40268B50FABDB87D5937439 /* DeviceLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLink.swift; sourceTree = "<group>"; };
+		A8313B775A09841539325546 /* DeviceRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRows.swift; sourceTree = "<group>"; };
+		D0524F5E84A38183B7FAF6B3 /* FileTransferFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileTransferFailure.swift; sourceTree = "<group>"; };
+		6D93DD5BF022B0429B419CDC /* EventTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventTime.swift; sourceTree = "<group>"; };
+		E930C2F590ADB85F4B4F0E6A /* DeviceActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceActivity.swift; sourceTree = "<group>"; };
 		97E7CADE3421345D4BFA26A5 /* SafeName.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafeName.swift; sourceTree = "<group>"; };
 		C859D053DC78587B277EF530 /* ClipboardSSLogo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardSSLogo.swift; sourceTree = "<group>"; };
 		D225AE7C77F080DFC079FC82 /* ShareHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareHandoff.swift; sourceTree = "<group>"; };
@@ -229,6 +237,10 @@
 				A059A29CBF2EC6A179625C1B /* DebugLog.swift */,
 				2DA042486B9F28FC2A991BB5 /* DeviceIdentity.swift */,
 				C40268B50FABDB87D5937439 /* DeviceLink.swift */,
+				A8313B775A09841539325546 /* DeviceRows.swift */,
+				D0524F5E84A38183B7FAF6B3 /* FileTransferFailure.swift */,
+				6D93DD5BF022B0429B419CDC /* EventTime.swift */,
+				E930C2F590ADB85F4B4F0E6A /* DeviceActivity.swift */,
 				97E7CADE3421345D4BFA26A5 /* SafeName.swift */,
 				C11D3B4155B034C9A150A66E /* FileReceiver.swift */,
 				636F2D8CAF716D18A4F5EEB7 /* FileSender.swift */,
@@ -449,6 +461,10 @@
 				3B4B83EC58D9FF31C7CBB901 /* DebugLog.swift in Sources */,
 				529657BEBE04E1C2D0DBE387 /* DeviceIdentity.swift in Sources */,
 				32E9DC26D887A323BAE1B0E1 /* DeviceLink.swift in Sources */,
+				606D8A491B5E26507FB778A6 /* DeviceRows.swift in Sources */,
+				1355D966BB81F2A178937619 /* FileTransferFailure.swift in Sources */,
+				AA0D3E655A617527051E9493 /* EventTime.swift in Sources */,
+				98BAFE3F1960EBE8020DC804 /* DeviceActivity.swift in Sources */,
 				05616BAC7D3284593E3DEE28 /* SafeName.swift in Sources */,
 				811774C1181884A0EBC20084 /* FileReceiver.swift in Sources */,
 				DFCFD9C4692C9B341EE3A14C /* FileSender.swift in Sources */,

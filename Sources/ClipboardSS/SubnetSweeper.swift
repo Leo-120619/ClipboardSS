@@ -157,22 +157,7 @@ extension SubnetSweeper {
     }
 
     static func probe(host: String, timeoutMs: Int) async -> Peer? {
-        let request = HTTPRequest(method: "GET", path: "/v1/id", headers: [:], body: Data())
-        let bytes = HTTPCodec.encodeRequest(request, host: "\(host):51888")
-        guard
-            let data = try? await exchange(bytes, host: host, timeoutMs: timeoutMs),
-            let response = try? HTTPCodec.parseResponse(data),
-            response.statusCode == 200,
-            let obj = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
-            let idStr = obj["deviceId"] as? String,
-            let id = UUID(uuidString: idStr)
-        else {
-            return nil
-        }
-
-        let name = (obj["deviceName"] as? String) ?? host
-        let version = (obj["v"] as? Int) ?? 1
-        return Peer(id: id, name: name, host: host, port: 51888, protocolVersion: version)
+        await LivenessPing.identify(host: host) { try await exchange($0, host: host, timeoutMs: timeoutMs) }
     }
 
     /// Sends one encoded HTTP request to `host:51888` and returns the raw response.
