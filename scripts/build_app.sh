@@ -6,12 +6,20 @@ set -euo pipefail
 # script generates the project with xcodegen, builds unsigned, stamps the icon, then
 # code-signs inside-out with the SynCity FZE Developer ID identity, the embedded
 # provisioning profile, and the entitlement files.
+#
+# CODESIGN_IDENTITY=- signs ad hoc instead, without a certificate: enough to check that
+# the app builds (CI does this), but such an app has no keychain access and cannot pair.
 
 INSTALL_APP=0
 if [[ "${1:-}" == "--install" ]]; then
     INSTALL_APP=1
 elif [[ "${1:-}" != "" ]]; then
     echo "Usage: $0 [--install]" >&2
+    exit 64
+fi
+
+if [[ "$INSTALL_APP" == "1" && "${CODESIGN_IDENTITY:-}" == "-" ]]; then
+    echo "Error: an ad hoc signed app cannot read the keys of paired devices, so it is not installed." >&2
     exit 64
 fi
 
@@ -106,22 +114,29 @@ TEAM_ID="H2GP3VABB6"
 PROFILE="$REPO_ROOT/Signing/ClipboardSS.provisionprofile"
 DEFAULT_SIGN_IDENTITY="Developer ID Application: SynCity FZE ($TEAM_ID)"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-$DEFAULT_SIGN_IDENTITY}"
-if ! security find-identity -v -p codesigning | grep -F "\"$SIGN_IDENTITY\"" >/dev/null; then
-    echo "Error: signing identity not found: $SIGN_IDENTITY" >&2
-    echo "Install the SynCity FZE Developer ID certificate, or set CODESIGN_IDENTITY to another" >&2
-    echo "team $TEAM_ID identity from: security find-identity -v -p codesigning" >&2
-    exit 1
+APP_ENTITLEMENTS=(--entitlements ClipboardSS.entitlements)
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    # macOS would not launch an ad hoc signed app that claims the restricted entitlements.
+    APP_ENTITLEMENTS=()
+    echo "Warning: signing ad hoc, only to check the build. This app cannot pair devices." >&2
+else
+    if ! security find-identity -v -p codesigning | grep -F "\"$SIGN_IDENTITY\"" >/dev/null; then
+        echo "Error: signing identity not found: $SIGN_IDENTITY" >&2
+        echo "Install the SynCity FZE Developer ID certificate, or set CODESIGN_IDENTITY to another" >&2
+        echo "team $TEAM_ID identity from: security find-identity -v -p codesigning" >&2
+        exit 1
+    fi
+    if [[ "$SIGN_IDENTITY" != *"($TEAM_ID)"* ]]; then
+        echo "Error: $SIGN_IDENTITY is not a team $TEAM_ID identity; the app would not launch." >&2
+        exit 1
+    fi
+    if [[ ! -f "$PROFILE" ]]; then
+        echo "Missing provisioning profile: $PROFILE" >&2
+        exit 66
+    fi
+    cp "$PROFILE" "$APP_DIR/Contents/embedded.provisionprofile"
+    echo "Signing with identity: $SIGN_IDENTITY"
 fi
-if [[ "$SIGN_IDENTITY" != *"($TEAM_ID)"* ]]; then
-    echo "Error: $SIGN_IDENTITY is not a team $TEAM_ID identity; the app would not launch." >&2
-    exit 1
-fi
-if [[ ! -f "$PROFILE" ]]; then
-    echo "Missing provisioning profile: $PROFILE" >&2
-    exit 66
-fi
-cp "$PROFILE" "$APP_DIR/Contents/embedded.provisionprofile"
-echo "Signing with identity: $SIGN_IDENTITY"
 
 # 6. Sign inside-out: the extension first, then the app.
 APPEX="$APP_DIR/Contents/PlugIns/ShareExtension.appex"
@@ -133,7 +148,7 @@ else
     echo "Warning: ShareExtension.appex missing from build output — share sheet won't appear." >&2
 fi
 codesign --force --options runtime --timestamp=none \
-    --entitlements ClipboardSS.entitlements \
+    ${APP_ENTITLEMENTS[@]+"${APP_ENTITLEMENTS[@]}"} \
     --sign "$SIGN_IDENTITY" "$APP_DIR"
 
 codesign --verify --deep --strict "$APP_DIR"

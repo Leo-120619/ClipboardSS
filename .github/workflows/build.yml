@@ -27,7 +27,8 @@ jobs:
       - name: Install XcodeGen
         run: command -v xcodegen >/dev/null || brew install xcodegen
 
-      # CI has no stable signing identity; ad-hoc signing is enough to verify the bundle.
+      # CI has no signing certificate. An ad hoc signature is enough to check that the app
+      # builds, but the resulting app cannot pair devices.
       - name: Build app bundle
         env:
           CODESIGN_IDENTITY: "-"
@@ -54,6 +55,19 @@ jobs:
 
       - name: Run Core tests
         run: dotnet test ClipboardSS.Windows/tests/ClipboardSS.Core.Tests
+
+  windows-app:
+    name: Windows app (build + tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build and run app tests
+        run: dotnet test ClipboardSS.Windows/tests/ClipboardSS.App.Tests
 
   companion:
     name: Flutter companion (tests)
