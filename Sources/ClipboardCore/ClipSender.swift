@@ -104,7 +104,13 @@ public struct ClipSender: Sendable {
 
     /// Sends `clip` to every paired device among `peers` at once, and says how each send ended.
     /// Throws only when the clip's own image cannot be read.
-    public func broadcast(clip: ClipItem, to peers: [Peer]) async throws -> [ClipDelivery] {
+    /// - Parameter onDelivery: called with each result as soon as it is known. A device that is asleep
+    ///   takes until the timeout, and the results of the others must not wait for that.
+    public func broadcast(
+        clip: ClipItem,
+        to peers: [Peer],
+        onDelivery: @MainActor (ClipDelivery) -> Void = { _ in }
+    ) async throws -> [ClipDelivery] {
         var targets: [(peer: Peer, key: SymmetricKey)] = []
         for peer in peers where peer.id != identity.id {
             if let key = try? await pairedStore.getKey(for: peer.id) { targets.append((peer, key)) }
@@ -131,21 +137,21 @@ public struct ClipSender: Sendable {
             sourceDeviceName: identity.name
         )
 
-        let outcomes = await withTaskGroup(of: (UUID, ClipDeliveryOutcome).self) { group in
+        let deliveries = await withTaskGroup(of: ClipDelivery.self) { group in
             for (peer, key) in targets {
-                group.addTask { (peer.id, await send(payload, to: peer, key: key)) }
+                group.addTask {
+                    let outcome = await send(payload, to: peer, key: key)
+                    return ClipDelivery(deviceId: peer.id, deviceName: peer.name, outcome: outcome)
+                }
             }
-            var outcomes: [UUID: ClipDeliveryOutcome] = [:]
-            for await (id, outcome) in group { outcomes[id] = outcome }
-            return outcomes
+            var deliveries: [UUID: ClipDelivery] = [:]
+            for await delivery in group {
+                deliveries[delivery.deviceId] = delivery
+                await onDelivery(delivery)
+            }
+            return deliveries
         }
-        return targets.map { target in
-            ClipDelivery(
-                deviceId: target.peer.id,
-                deviceName: target.peer.name,
-                outcome: outcomes[target.peer.id] ?? .unreachable
-            )
-        }
+        return targets.compactMap { deliveries[$0.peer.id] }
     }
 
     private func send(_ payload: ClipPayload, to peer: Peer, key: SymmetricKey) async -> ClipDeliveryOutcome {

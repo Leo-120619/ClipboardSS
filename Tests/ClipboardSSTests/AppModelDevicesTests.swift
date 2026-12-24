@@ -592,6 +592,45 @@ struct AppModelDevicesTests {
         #expect(try !mac.savedActivity().contains(phone.id.uuidString))
     }
 
+    /// A second device next to the phone, which then stops answering without refusing either.
+    private func addPCWhilePhoneHangs() async throws -> TestApp {
+        try await pair()
+        let pc = try await lan.addApp("PC", at: "10.0.0.3")
+        let key = SymmetricKey(size: .bits256)
+        try await mac.model.addPairedDevice(pc.id, name: "PC", host: "10.0.0.3", key: key)
+        try await pc.model.addPairedDevice(mac.id, name: "Mac", host: "10.0.0.1", key: key)
+        await mac.model.refreshDeviceLiveness()
+        try await lan.settle()
+        lan.hanging = ["10.0.0.2"]
+        return pc
+    }
+
+    @Test("what one device got is listed at once, while another does not answer")
+    func resultDoesNotWaitForOtherDevices() async throws {
+        let pc = try await addPCWhilePhoneHangs()
+        mac.model.broadcastCaptured(try mac.model.store.addText("hello"))
+        try await eventually { mac.activity.contains { $0.deviceId == pc.id && $0.status == .done } }
+        #expect(!mac.activity.contains { $0.deviceId == phone.id })
+
+        lan.hanging = []
+        try await eventually { mac.activity.contains { $0.deviceId == phone.id && $0.status == .done } }
+        #expect(mac.activity.count == 2)
+    }
+
+    @Test("a failure is reported at once, while another device does not answer")
+    func failureDoesNotWaitForOtherDevices() async throws {
+        let pc = try await addPCWhilePhoneHangs()
+        lan.switchedOff = ["10.0.0.3"]
+        mac.model.broadcastCaptured(try mac.model.store.addText("hello"))
+        try await eventually { mac.model.lastError == "Not sent to PC. It could not be reached." }
+        #expect(mac.activity.map(\.deviceId) == [pc.id])
+
+        lan.switchedOff = ["10.0.0.2", "10.0.0.3"]
+        lan.hanging = []
+        try await eventually { mac.activity.count == 2 }
+        #expect(mac.model.lastError == "Not sent to PC and Phone. It could not be reached.")
+    }
+
     @Test("the list and the last times are still there after a restart")
     func historySurvivesRestart() async throws {
         try await pair()
@@ -622,6 +661,8 @@ private final class Lan {
     private var apps: [String: TestApp] = [:]
     /// Addresses that do not answer; they can still send.
     var switchedOff: Set<String> = []
+    /// Addresses that keep a sender waiting, like a phone that is asleep.
+    var hanging: Set<String> = []
     /// Bonjour service names, and the addresses behind them.
     var services: [String: String] = [:]
     /// Answers every request instead of the app at its address.
@@ -676,6 +717,7 @@ private final class Lan {
         defer { underWay -= 1 }
         await Task.yield()
         let destination = services[host] ?? host
+        while hanging.contains(destination) { try await Task.sleep(for: .milliseconds(5)) }
         guard !switchedOff.contains(destination), let app = apps[destination], let source = address(of: sender) else {
             throw URLError(.cannotConnectToHost)
         }

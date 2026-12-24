@@ -680,10 +680,16 @@ final class AppModel: ObservableObject {
 
     // MARK: - Sending clips
 
-    /// Sends `clip` to every paired device that can be sent to, and records how each send ended.
+    /// Sends `clip` to every paired device that can be sent to, and records how each send ended as
+    /// soon as it has.
+    /// - Parameter onNews: called with what the user has to be told so far, whenever that grows.
     /// - Returns: The results, and what the user has to be told: failures that are news, or why the
     ///   clip could not be sent at all.
-    func send(_ clip: ClipItem, automatic: Bool) async -> (deliveries: [ClipDelivery], notice: String?) {
+    func send(
+        _ clip: ClipItem,
+        automatic: Bool,
+        onNews: @MainActor (String) -> Void = { _ in }
+    ) async -> (deliveries: [ClipDelivery], notice: String?) {
         let targets = Self.composeSendTargets(
             mdnsPeers: peerBrowser.peers,
             pairedDevices: pairedDevices,
@@ -691,39 +697,46 @@ final class AppModel: ObservableObject {
             verifiedOnlineIds: links.reachableIds
         )
         let startedAt = clock()
-        let deliveries: [ClipDelivery]
+        var news: [ClipDelivery] = []
         do {
-            deliveries = try await clipSender.broadcast(clip: clip, to: targets)
+            let deliveries = try await clipSender.broadcast(clip: clip, to: targets) { delivery in
+                guard noteDelivery(delivery, of: clip.type, startedAt: startedAt, automatic: automatic) else { return }
+                news.append(delivery)
+                onNews(ClipDelivery.message(news))
+            }
+            return (deliveries, news.isEmpty ? nil : ClipDelivery.message(news))
         } catch {
             return ([], error.localizedDescription)
         }
+    }
 
+    /// Records how sending a clip to one device ended.
+    /// - Returns: Whether it is a failure that the user has not been told about yet.
+    private func noteDelivery(_ delivery: ClipDelivery, of type: ClipType, startedAt: Date, automatic: Bool) -> Bool {
+        let id = delivery.deviceId
+        // Unpaired meanwhile: nothing is remembered about it any more.
+        guard pairedDevice(id) != nil else { return false }
         links.refresh(now: clock())
-        var news: [ClipDelivery] = []
-        for delivery in deliveries where pairedDevice(delivery.deviceId) != nil {
-            let id = delivery.deviceId
-            let failure = delivery.outcome.failureMessage
-            if failure == nil {
-                reportedClipFailures[id] = nil
-            } else {
-                // A device that is simply switched off is no news with every copy.
-                if automatic, delivery.outcome == .unreachable, !links.isReachable(id), !links.isHeard(id) { continue }
-                if reportedClipFailures.updateValue(delivery.outcome, forKey: id) != delivery.outcome {
-                    news.append(delivery)
-                }
-            }
-            noteClip(
-                clip.type,
-                id,
-                delivery.deviceName,
-                .sent,
-                startedAt: startedAt,
-                status: failure == nil ? .done : .failed,
-                detail: failure
-            )
+        let failure = delivery.outcome.failureMessage
+        var isNews = false
+        if failure == nil {
+            reportedClipFailures[id] = nil
+        } else {
+            // A device that is simply switched off is no news with every copy.
+            if automatic, delivery.outcome == .unreachable, !links.isReachable(id), !links.isHeard(id) { return false }
+            isNews = reportedClipFailures.updateValue(delivery.outcome, forKey: id) != delivery.outcome
         }
+        noteClip(
+            type,
+            id,
+            delivery.deviceName,
+            .sent,
+            startedAt: startedAt,
+            status: failure == nil ? .done : .failed,
+            detail: failure
+        )
         activityChanged()
-        return (deliveries, news.isEmpty ? nil : ClipDelivery.message(news))
+        return isNews
     }
 
     /// Sends a clip that was just captured locally (a genuine copy or a new
@@ -731,7 +744,9 @@ final class AppModel: ObservableObject {
     func broadcastCaptured(_ clip: ClipItem) {
         onClipBroadcast?(clip)
         Task {
-            if let notice = await send(clip, automatic: true).notice { lastError = notice }
+            let result = await send(clip, automatic: true) { lastError = $0 }
+            // Failures were reported as they came. Without any result the clip could not be sent at all.
+            if result.deliveries.isEmpty, let notice = result.notice { lastError = notice }
         }
     }
 
