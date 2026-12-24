@@ -24,6 +24,10 @@ class FakeLan {
   /// `METHOD path` of every request delivered to each host.
   final Map<String, List<String>> requests = {};
 
+  /// Requests to these hosts wait until the future completes, as with a phone that
+  /// is asleep.
+  final Map<String, Future<void>> hanging = {};
+
   /// The answers to requests for this path get lost.
   String? unansweredPath;
 
@@ -38,6 +42,7 @@ class FakeLan {
       http.runWithClient(body, () => clientFor(sourceHost));
 
   http.Client clientFor(String sourceHost) => MockClient((request) async {
+    await hanging[request.url.host];
     final target = _hosts[request.url.host];
     if (target == null) {
       throw SocketException('No route to ${request.url.host}');

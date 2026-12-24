@@ -503,6 +503,58 @@ public sealed class DeviceManagerTests : IDisposable
         Assert.Empty(_phone.SavedFiles);
     }
 
+    /// <summary>A second device next to the phone, which then stops answering without refusing either.</summary>
+    private async Task<(App Tablet, TaskCompletionSource PhoneAwake)> AddTabletWhilePhoneHangsAsync()
+    {
+        await PairAsync();
+        var tablet = new App(_lan, "10.0.0.3", "Tablet");
+        var key = Enumerable.Repeat((byte)6, 32).ToArray();
+        _pc.Store.AddDevice(new PairedDevice(tablet.Identity.Id, "Tablet", tablet.Host), key);
+        tablet.Store.AddDevice(new PairedDevice(_pc.Identity.Id, "PC", _pc.Host), key);
+        await _pc.Manager.NotePairedAsync(tablet.Identity.Id);
+        await _lan.SettleAsync();
+        var awake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _lan.Hanging = (_phone.Host, awake.Task);
+        return (tablet, awake);
+    }
+
+    [Fact]
+    public async Task WhatOneDeviceGotIsListedAtOnceWhileAnotherDoesNotAnswer()
+    {
+        var (tablet, awake) = await AddTabletWhilePhoneHangsAsync();
+        using var _ = tablet;
+        var sending = _pc.Manager.SendClipAsync(Clip("hello"), Token);
+        await _pc.Eventually(() => _pc.Manager.Snapshot().Activity.Count == 1);
+        Assert.Equal((tablet.Identity.Id, ActivityStatus.Done), (PcEntry.DeviceId, PcEntry.Status));
+
+        awake.SetResult();
+        Assert.Equal(2, (await sending).Deliveries.Count);
+        Assert.Equal(2, _pc.Manager.Snapshot().Activity.Count);
+    }
+
+    [Fact]
+    public async Task AFailureIsReportedAtOnceWhileAnotherDeviceDoesNotAnswer()
+    {
+        var (tablet, awake) = await AddTabletWhilePhoneHangsAsync();
+        using var _ = tablet;
+        _lan.SwitchedOff.Add(tablet.Host);
+        string? told = null;
+        var clip = Clip("hello");
+        var sending = _pc.Manager.SendClipAsync(clip, Token, news => Volatile.Write(ref told, news));
+        await _pc.Eventually(() => Volatile.Read(ref told) == "Not sent to Tablet. It could not be reached.");
+
+        // Copying it again tries the tablet again, without waiting for the phone.
+        _lan.SwitchedOff.Clear();
+        var again = await _pc.Manager.SendClipAsync(clip, Token);
+        Assert.Equal((tablet.Identity.Id, ClipDeliveryOutcome.Delivered),
+            (Assert.Single(again.Deliveries).DeviceId, again.Deliveries[0].Outcome));
+
+        _lan.SwitchedOff.Add(_phone.Host);
+        awake.SetResult();
+        Assert.Equal("Not sent to Tablet and Phone. It could not be reached.", (await sending).Notice);
+        Assert.Equal("Not sent to Tablet and Phone. It could not be reached.", Volatile.Read(ref told));
+    }
+
     [Fact]
     public async Task UnpairingForgetsTheDeviceAndWhatWasExchangedWithIt()
     {
@@ -592,6 +644,8 @@ public sealed class DeviceManagerTests : IDisposable
         public Dictionary<string, App> Apps { get; } = [];
         /// <summary>Hosts that do not answer; they can still send.</summary>
         public HashSet<string> SwitchedOff { get; } = [];
+        /// <summary>A host that keeps its senders waiting until the task ends, like a phone that is asleep.</summary>
+        public (string Host, Task Awake)? Hanging { get; set; }
         /// <summary>Answers every request instead of the app at its address.</summary>
         public Func<string, HttpResponse>? Answer { get; set; }
         /// <summary>Runs before a request is delivered.</summary>
@@ -619,6 +673,7 @@ public sealed class DeviceManagerTests : IDisposable
             try
             {
                 await Task.Yield();
+                if (Hanging is { } hanging && hanging.Host == to) await hanging.Awake.WaitAsync(cancellationToken);
                 if (SwitchedOff.Contains(to) || !Apps.TryGetValue(to, out var app)) throw new IOException("No route to host");
                 var request = HttpCodec.ParseRequest(data);
                 if (OnRequest is { } hook) await hook(request.Path, cancellationToken);

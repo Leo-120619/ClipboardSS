@@ -441,12 +441,12 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         Refresh();
         try
         {
-            var report = await Devices.SendClipAsync(clip, cancellationToken);
+            var report = await Devices.SendClipAsync(
+                clip, cancellationToken, notice => _dispatcher.BeginInvoke(() => LastError = notice));
             var failures = report.Deliveries.Where(delivery => delivery.Outcome != ClipDeliveryOutcome.Delivered).ToArray();
             SyncLog.Write(_settings.StorageDirectory,
                 $"clip {clip.Type} sent: targets={report.Deliveries.Count} failed={failures.Length}"
                 + string.Concat(failures.Select(failure => $" [{failure.DeviceName}: {failure.Outcome} {failure.Reason}]")));
-            if (report.Notice is { } notice) LastError = notice;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {

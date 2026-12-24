@@ -635,6 +635,33 @@ void main() {
     expect(pc.activity.active, isEmpty);
   });
 
+  test(
+    'what one device got is listed at once, while another does not answer',
+    () async {
+      await pair();
+      const tabletId = '550e8400-e29b-41d4-a716-446655440000';
+      await phone.pairedStore.addDevice(
+        PairedDevice(id: tabletId, name: 'Tablet', host: '10.0.0.3'),
+        SecretKey(List.filled(32, 5)),
+      );
+      final asleep = Completer<void>();
+      lan.hanging['10.0.0.3'] = asleep.future;
+
+      final sending = lan.from(phoneHost, () => phone.sendClip(clip('hello')));
+      await pumpEventQueue(times: 200);
+      expect(phone.activity.entries.single.deviceId, pc.identity.id);
+      expect(phone.activity.entries.single.status, ActivityStatus.done);
+
+      asleep.complete();
+      final summary = await sending;
+      expect(
+        summary.message,
+        'Sent to PC. Not sent to Tablet. It could not be reached.',
+      );
+      expect(phone.activity.entries, hasLength(2));
+    },
+  );
+
   test('unpairing forgets the device and what was exchanged with it', () async {
     await pair();
     await phone.sendClip(clip('hello'));

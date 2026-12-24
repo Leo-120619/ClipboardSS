@@ -70,8 +70,14 @@ class ClipSender {
   }) : _client = client ?? http.Client();
 
   /// Sends [clip] to every paired peer at once, so that one that does not answer
-  /// does not hold up the others.
-  Future<ClipSendSummary> broadcast(ClipPayload clip, List<Peer> peers) async {
+  /// does not hold up the others. [onDelivery] gets each result, with the canonical
+  /// device id, as soon as it is known: a device that is asleep takes until the
+  /// timeout.
+  Future<ClipSendSummary> broadcast(
+    ClipPayload clip,
+    List<Peer> peers, {
+    void Function(String deviceId, ClipDeliveryOutcome outcome)? onDelivery,
+  }) async {
     final targets = <Peer>[];
     final keys = <SecretKey>[];
     for (final peer in peers) {
@@ -85,7 +91,11 @@ class ClipSender {
       keys.add(key);
     }
     final outcomes = await Future.wait([
-      for (var i = 0; i < targets.length; i++) _send(clip, targets[i], keys[i]),
+      for (var i = 0; i < targets.length; i++)
+        _send(clip, targets[i], keys[i]).then((outcome) {
+          onDelivery?.call(canonicalDeviceId(targets[i].id), outcome);
+          return outcome;
+        }),
     ]);
     return ClipSendSummary(
       outcomes: {

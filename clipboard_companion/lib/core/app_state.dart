@@ -1368,45 +1368,60 @@ class AppState extends ChangeNotifier {
     for (final id in ids) {
       _lastClips[id] = clip.contentHash;
     }
-    final summary = await clipSender.broadcast(clip, targets);
-    // Copying the same again tries again where it did not arrive.
+    final summary = await clipSender.broadcast(
+      clip,
+      targets,
+      onDelivery: (deviceId, outcome) => _noteDelivery(
+        clip,
+        deviceId,
+        outcome,
+        startedAt: startedAt,
+        automatic: automatic,
+      ),
+    );
+    // Those that nothing was sent to, because their key could not be read.
     for (final id in ids) {
-      if (summary.outcomes[id] != ClipDeliveryOutcome.delivered &&
-          _lastClips[id] == clip.contentHash) {
-        _lastClips.remove(id);
-      }
-    }
-    final finishedAt = _now();
-    var logged = false;
-    summary.outcomes.forEach((deviceId, outcome) {
-      // Unpaired meanwhile: nothing is remembered about it any more.
-      if (pairedDevice(deviceId) == null) return;
-      final expectedMiss =
-          automatic &&
-          outcome == ClipDeliveryOutcome.unreachable &&
-          !links.isReachable(deviceId) &&
-          !links.isHeard(deviceId);
-      if (expectedMiss) return;
-      activity.add(
-        _clipActivity(
-          clip,
-          deviceId,
-          ActivityDirection.sent,
-          startedAt,
-          finishedAt: finishedAt,
-          status: outcome == ClipDeliveryOutcome.delivered
-              ? ActivityStatus.done
-              : ActivityStatus.failed,
-          detail: outcome.failureMessage,
-        ),
-      );
-      logged = true;
-    });
-    if (logged) {
-      unawaited(_saveActivity());
-      notifyListeners();
+      if (!summary.outcomes.containsKey(id)) _forgetLastClip(id, clip);
     }
     return summary;
+  }
+
+  /// Copying the same again tries again where it did not arrive.
+  void _forgetLastClip(String deviceId, ClipPayload clip) {
+    if (_lastClips[deviceId] == clip.contentHash) _lastClips.remove(deviceId);
+  }
+
+  /// Records how sending [clip] to one device ended.
+  void _noteDelivery(
+    ClipPayload clip,
+    String deviceId,
+    ClipDeliveryOutcome outcome, {
+    required DateTime startedAt,
+    required bool automatic,
+  }) {
+    final delivered = outcome == ClipDeliveryOutcome.delivered;
+    if (!delivered) _forgetLastClip(deviceId, clip);
+    // Unpaired meanwhile: nothing is remembered about it any more.
+    if (pairedDevice(deviceId) == null) return;
+    final expectedMiss =
+        automatic &&
+        outcome == ClipDeliveryOutcome.unreachable &&
+        !links.isReachable(deviceId) &&
+        !links.isHeard(deviceId);
+    if (expectedMiss) return;
+    activity.add(
+      _clipActivity(
+        clip,
+        deviceId,
+        ActivityDirection.sent,
+        startedAt,
+        finishedAt: _now(),
+        status: delivered ? ActivityStatus.done : ActivityStatus.failed,
+        detail: outcome.failureMessage,
+      ),
+    );
+    unawaited(_saveActivity());
+    notifyListeners();
   }
 
   DeviceActivity _clipActivity(

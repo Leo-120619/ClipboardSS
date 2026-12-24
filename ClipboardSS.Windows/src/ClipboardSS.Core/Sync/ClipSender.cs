@@ -30,10 +30,15 @@ public sealed class ClipSender(
     string storageDirectory)
 {
     /// <summary>Sends <paramref name="clip"/> to every paired device among <paramref name="peers"/> at once.</summary>
+    /// <param name="onDelivery">
+    /// Gets each result as soon as it is known, one at a time. A device that is asleep takes until the timeout, and
+    /// the results of the others must not wait for that.
+    /// </param>
     public async Task<IReadOnlyList<ClipDelivery>> BroadcastAsync(
         ClipItem clip,
         IEnumerable<Peer> peers,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<ClipDelivery>? onDelivery = null)
     {
         var targets = peers
             .Where(peer => peer.Id != identity.Id)
@@ -65,7 +70,15 @@ public sealed class ClipSender(
             ContentHash = clip.ContentHash,
             SourceDeviceName = identity.Name,
         };
-        return await Task.WhenAll(targets.Select(target => SendAsync(payload, target.Peer, target.Key, cancellationToken)));
+        var sends = targets.Select(target => SendAsync(payload, target.Peer, target.Key, cancellationToken)).ToArray();
+        var pending = sends.ToList();
+        while (pending.Count > 0)
+        {
+            var ended = await Task.WhenAny(pending);
+            pending.Remove(ended);
+            onDelivery?.Invoke(await ended);
+        }
+        return await Task.WhenAll(sends);
     }
 
     /// <summary>Null if there is none. One that cannot be read must not keep the clip from the other devices.</summary>

@@ -447,8 +447,15 @@ public sealed class DeviceManager : IDisposable
     /// Sends a copy to every device that is not paused and does not have it already: Windows reports the same copy
     /// again as it is pasted, or as the app it was made in quits. A device that is simply off is no news: it is
     /// neither listed nor reported for every copy. Any other failure is reported once until a send gets through.
+    /// Each result is listed as soon as it is known.
     /// </summary>
-    public async Task<ClipSendReport> SendClipAsync(ClipItem clip, CancellationToken cancellationToken = default)
+    /// <param name="onNews">
+    /// Gets what the user has to be told so far, whenever that grows. Called on any thread, one call at a time.
+    /// </param>
+    public async Task<ClipSendReport> SendClipAsync(
+        ClipItem clip,
+        CancellationToken cancellationToken = default,
+        Action<string>? onNews = null)
     {
         var devices = _store.Devices;
         var peers = _network.VisiblePeers;
@@ -463,59 +470,66 @@ public sealed class DeviceManager : IDisposable
                 .ToArray();
             foreach (var target in targets) _lastClips[target.Id] = clip.ContentHash;
         }
-        IReadOnlyList<ClipDelivery> deliveries = [];
+        var undelivered = targets.Select(target => target.Id).ToHashSet();
+        var news = new List<ClipDelivery>();
+        void Ended(ClipDelivery delivery)
+        {
+            if (delivery.Outcome == ClipDeliveryOutcome.Delivered) undelivered.Remove(delivery.DeviceId);
+            else ForgetLastClip(delivery.DeviceId, clip);
+            if (!NoteDelivery(delivery, clip.Type, startedAt)) return;
+            news.Add(delivery);
+            onNews?.Invoke(ClipDelivery.Message(news));
+        }
         try
         {
             // Off the caller's thread: encoding and sealing an image takes a while.
-            deliveries = await Task.Run(
-                () => _clipSender.BroadcastAsync(clip, targets, cancellationToken), cancellationToken).ConfigureAwait(false);
+            var deliveries = await Task.Run(
+                () => _clipSender.BroadcastAsync(clip, targets, cancellationToken, Ended), cancellationToken).ConfigureAwait(false);
+            return new(deliveries, news.Count == 0 ? null : ClipDelivery.Message(news));
         }
         finally
         {
-            // Copying the same again tries again where it did not arrive.
-            var missed = targets.Select(target => target.Id).Except(deliveries
-                .Where(delivery => delivery.Outcome == ClipDeliveryOutcome.Delivered)
-                .Select(delivery => delivery.DeviceId));
-            lock (_gate)
-            {
-                foreach (var id in missed)
-                    if (_lastClips.GetValueOrDefault(id) == clip.ContentHash) _lastClips.Remove(id);
-            }
+            // Also those without a result, when the send was cancelled or could not start.
+            foreach (var id in undelivered) ForgetLastClip(id, clip);
         }
+    }
 
-        var news = new List<ClipDelivery>();
-        var listed = false;
+    /// <summary>Copying the same again tries again where it did not arrive.</summary>
+    private void ForgetLastClip(Guid deviceId, ClipItem clip)
+    {
+        lock (_gate)
+            if (_lastClips.GetValueOrDefault(deviceId) == clip.ContentHash) _lastClips.Remove(deviceId);
+    }
+
+    /// <summary>Records how sending a clip to one device ended.</summary>
+    /// <returns>Whether it is a failure that the user has not been told about yet.</returns>
+    private bool NoteDelivery(ClipDelivery delivery, ClipType type, DateTimeOffset startedAt)
+    {
+        var id = delivery.DeviceId;
+        var isNews = false;
         lock (_gate)
         {
+            // Unpaired meanwhile: nothing is remembered about it any more.
+            if (Find(id) is null) return false;
             var finishedAt = _clock();
             _links.Refresh(finishedAt);
-            foreach (var delivery in deliveries)
+            if (delivery.Outcome == ClipDeliveryOutcome.Delivered) _reportedFailures.Remove(id);
+            else if (delivery.Outcome == ClipDeliveryOutcome.Unreachable && !_links.IsReachable(id) && !_links.IsHeard(id)) return false;
+            else if (!_reportedFailures.TryGetValue(id, out var reported) || reported != delivery.Outcome)
             {
-                var id = delivery.DeviceId;
-                // Unpaired meanwhile: nothing is remembered about it any more.
-                if (Find(id) is null) continue;
-                if (delivery.Outcome == ClipDeliveryOutcome.Delivered) _reportedFailures.Remove(id);
-                else if (delivery.Outcome == ClipDeliveryOutcome.Unreachable && !_links.IsReachable(id) && !_links.IsHeard(id)) continue;
-                else if (!_reportedFailures.TryGetValue(id, out var reported) || reported != delivery.Outcome)
-                {
-                    _reportedFailures[id] = delivery.Outcome;
-                    news.Add(delivery);
-                }
-                _activity.Add(ClipEntry(clip.Type, id, delivery.DeviceName, ActivityDirection.Sent, startedAt) with
-                {
-                    FinishedAt = finishedAt,
-                    Status = delivery.Outcome == ClipDeliveryOutcome.Delivered ? ActivityStatus.Done : ActivityStatus.Failed,
-                    Detail = delivery.Outcome.FailureMessage(),
-                });
-                listed = true;
+                _reportedFailures[id] = delivery.Outcome;
+                isNews = true;
             }
+            _activity.Add(ClipEntry(type, id, delivery.DeviceName, ActivityDirection.Sent, startedAt) with
+            {
+                FinishedAt = finishedAt,
+                Status = delivery.Outcome == ClipDeliveryOutcome.Delivered ? ActivityStatus.Done : ActivityStatus.Failed,
+                Detail = delivery.Outcome.FailureMessage(),
+            });
         }
-        if (listed)
-        {
-            SaveActivity();
-            Changed?.Invoke();
-        }
-        return new(deliveries, news.Count == 0 ? null : ClipDelivery.Message(news));
+        SaveActivity();
+        Changed?.Invoke();
+        return isNews;
     }
 
     /// <summary>A clip from a paired device was taken.</summary>
