@@ -250,6 +250,31 @@ struct AppModelShareTests {
         #expect(FileManager.default.fileExists(atPath: late.path))
         #expect(fixture.model.pendingSend?.shareDrops == [AppModel.shareKey(late)])
     }
+
+    @Test("pausing the device puts the files that have not left yet back into the outbox")
+    func pausingReturnsWaitingFiles() async throws {
+        let transport = CountingTransport(held: true)
+        let fixture = try await ShareFixture(transport: transport)
+        await fixture.goOnline([fixture.deviceId])
+        let drop = try fixture.makeDrop(names: ["a.png", "b.png", "c.png"])
+        fixture.model.enqueueShares(ShareInbox.pendingDrops(in: fixture.outbox))
+        #expect(fixture.model.transfers.map(\.title) == ["c.png", "b.png", "a.png"])
+
+        // a.png is on its way, the others are still waiting for it.
+        await fixture.model.setDevicePaused(fixture.deviceId, true)
+        #expect(fixture.model.transfers.map(\.title) == ["a.png"])
+        #expect(fixture.model.pendingShares.map { $0.fileURLs.map(\.lastPathComponent) } == [["b.png", "c.png"]])
+        transport.release()
+        try await fixture.waitForTransfersToSettle()
+        #expect(fixture.model.transfers.map(\.status) == [.cancelled])
+        #expect(FileManager.default.fileExists(atPath: drop.path))
+
+        await fixture.model.setDevicePaused(fixture.deviceId, false)
+        await fixture.goOnline([fixture.deviceId])
+        #expect(fixture.model.transfers.map(\.title) == ["c.png", "b.png", "a.png"])
+        try await fixture.waitForTransfersToSettle()
+        #expect(!FileManager.default.fileExists(atPath: drop.path))
+    }
 }
 
 @MainActor

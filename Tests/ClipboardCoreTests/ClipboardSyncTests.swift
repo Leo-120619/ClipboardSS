@@ -275,13 +275,13 @@ struct ClipboardSyncTests {
     }
 
     @Test("ClipSender tells apart why a clip did not arrive", arguments: [
-        (426, #"{"status":"upgradeRequired","minVersion":2}"#, ClipDeliveryOutcome.needsUpdate),
+        (426, #"{"status":"upgradeRequired","minVersion":2}"#, .needsUpdate),
         (401, "Unauthorized", .refused),
         (400, #"{"status":"stale"}"#, .clockOutOfSync),
         (400, "Bad Request", .rejected),
         (500, "Nope", .rejected),
         (nil, "", .unreachable),
-    ])
+    ] as [(Int?, String, ClipDeliveryOutcome)])
     func clipSenderTellsWhy(statusCode: Int?, body: String, outcome: ClipDeliveryOutcome) async throws {
         let pairedStore = try PairedDeviceStore(storageURL: try syncTemporaryDirectory().appendingPathComponent("keys.json"), keyStorage: FakePairKeyStorage())
         let transport = FakePeerTransport()
