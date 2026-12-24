@@ -160,11 +160,13 @@ public struct ClipSender: Sendable {
             )
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
+            let body = try encoder.encode(envelope)
+            guard body.count <= HTTPCodec.maxBodySize else { return .tooLarge }
             let request = HTTPRequest(
                 method: "POST",
                 path: "/v1/clip",
                 headers: ["Content-Type": "application/json"],
-                body: try encoder.encode(envelope)
+                body: body
             )
             let data = try await transport.send(
                 HTTPCodec.encodeRequest(request, host: "\(peer.host):\(peer.port)"),

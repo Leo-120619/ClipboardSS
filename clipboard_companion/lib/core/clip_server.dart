@@ -24,9 +24,6 @@ class ClipServerStartException implements Exception {
   String toString() => message;
 }
 
-/// Largest request body any route accepts (mirrors the Mac and Windows HTTP codecs).
-const int maxRequestBodySize = 20 * 1024 * 1024;
-
 /// Thrown by [readBodyCapped] when a request body is larger than allowed.
 class BodyTooLargeException implements Exception {
   const BodyTooLargeException();
@@ -37,29 +34,47 @@ class BodyTooLargeException implements Exception {
 
 /// Reads a request body without ever buffering more than [max] bytes (shelf has no cap of
 /// its own). Rejects up front when `Content-Length` already exceeds [max], and stops reading
-/// as soon as the running total does.
+/// as soon as the running total does, when [hasRoomFor] refuses a part of it, or with a
+/// [TimeoutException] when it is not complete within [deadline].
+///
+/// Stops by pausing: cancelling closes the connection before an answer is out, and without
+/// a listener the server waits for the rest of the body before it answers.
 Future<Uint8List> readBodyCapped(
   Request request, {
   int max = maxRequestBodySize,
-}) async {
-  final declared = request.contentLength;
-  if (declared != null && declared > max) {
-    throw const BodyTooLargeException();
+  Duration? deadline,
+  bool Function(int bytes)? hasRoomFor,
+}) {
+  final body = Completer<Uint8List>();
+  final received = BytesBuilder(copy: false);
+  final subscription = request.read().listen(null);
+
+  void stop(Object error, [StackTrace? stackTrace]) {
+    subscription.pause();
+    if (!body.isCompleted) body.completeError(error, stackTrace);
   }
-  final builder = BytesBuilder(copy: false);
-  await for (final chunk in request.read()) {
-    if (builder.length + chunk.length > max) {
-      throw const BodyTooLargeException();
-    }
-    builder.add(chunk);
-  }
-  return builder.takeBytes();
+
+  subscription
+    ..onData((part) {
+      if (received.length + part.length > max ||
+          !(hasRoomFor?.call(part.length) ?? true)) {
+        return stop(const BodyTooLargeException());
+      }
+      received.add(part);
+    })
+    ..onError(stop)
+    ..onDone(() {
+      if (!body.isCompleted) body.complete(received.takeBytes());
+    });
+  if ((request.contentLength ?? 0) > max) stop(const BodyTooLargeException());
+  if (deadline == null) return body.future;
+
+  final timer = Timer(
+    deadline,
+    () => stop(TimeoutException('The request did not arrive', deadline)),
+  );
+  return body.future.whenComplete(timer.cancel);
 }
-
-Future<dynamic> _readJsonCapped(Request request) async =>
-    jsonDecode(utf8.decode(await readBodyCapped(request)));
-
-Response _payloadTooLarge() => Response(413, body: 'Payload Too Large');
 
 /// 426 for an envelope whose `v` is not [wireProtocolVersion].
 Response _upgradeRequired() => Response(
@@ -73,8 +88,41 @@ const upgradeRequiredBody = {
   'minVersion': wireProtocolVersion,
 };
 
+/// Hands on a connection only while there is room and closes the others unread.
+class _LimitedServerSocket extends StreamView<Socket> implements ServerSocket {
+  final ServerSocket _socket;
+
+  _LimitedServerSocket(this._socket, bool Function() hasRoom)
+    : super(
+        _socket.where((connection) {
+          final accepted = hasRoom();
+          if (!accepted) connection.destroy();
+          return accepted;
+        }),
+      );
+
+  @override
+  InternetAddress get address => _socket.address;
+
+  @override
+  int get port => _socket.port;
+
+  @override
+  Future<ServerSocket> close() => _socket.close();
+}
+
 class ClipServer {
   static const defaultPort = 51888;
+
+  /// More than this at once is no device syncing (as on the Mac and Windows).
+  static const maxConnections = 64;
+
+  /// How long a request may take to arrive (as on the Mac and Windows).
+  static const defaultRequestDeadline = Duration(seconds: 15);
+
+  /// What requests being received may take up together: nobody has proved to be a
+  /// paired device before a request is complete.
+  static const maxBytesInFlight = 64 * 1024 * 1024;
 
   final DeviceIdentity identity;
   final PairingCoordinator pairingCoordinator;
@@ -98,7 +146,10 @@ class ClipServer {
 
   /// The port to listen on; 0 picks a free one.
   final int _requestedPort;
+  final Duration requestDeadline;
+  ServerSocket? _socket;
   HttpServer? _server;
+  int _bytesInFlight = 0;
   int get port => _server?.port ?? 0;
 
   ClipServer({
@@ -109,6 +160,7 @@ class ClipServer {
     this.fileReceiver,
     ReplayGuard? replayGuard,
     int port = defaultPort,
+    this.requestDeadline = defaultRequestDeadline,
   }) : replayGuard = replayGuard ?? ReplayGuard(),
        _requestedPort = port;
 
@@ -144,8 +196,8 @@ class ClipServer {
     });
     router.post('/v1/pair/start', _handlePairStart);
     router.post('/v1/pair/reveal', _handlePairReveal);
-    // The target may hold this up to 60 s for its user; shelf has no request
-    // deadline, and clients use a 75 s timeout for it.
+    // The target may hold this up to 60 s for its user; the request deadline only
+    // covers receiving it, and clients use a 75 s timeout for it.
     router.post('/v1/pair/confirm', _handlePairConfirm);
     router.post(LivenessPing.path, _handlePing);
     router.post('/v1/clip', _handleClip);
@@ -156,32 +208,79 @@ class ClipServer {
 
     return const Pipeline()
         .addMiddleware(logRequests())
+        .addMiddleware(_receiveFirst)
         .addHandler(router.call);
   }
 
-  Future<void> start() async {
-    final handler = buildHandler();
-
+  /// Takes in the whole request before [handler] runs (see [_bodyOf]). One that is not
+  /// complete within [requestDeadline], is too long, or for which there is no room at the
+  /// moment, is refused, and the server closes its connection.
+  Handler _receiveFirst(Handler handler) => (request) async {
+    var received = 0;
     try {
-      _server = await io.serve(
-        handler,
-        InternetAddress.anyIPv4,
-        _requestedPort,
-      );
+      final Uint8List body;
+      try {
+        body = await readBodyCapped(
+          request,
+          deadline: requestDeadline,
+          hasRoomFor: (bytes) {
+            received += bytes;
+            _bytesInFlight += bytes;
+            return _bytesInFlight <= maxBytesInFlight;
+          },
+        );
+      } on BodyTooLargeException {
+        return Response(413, body: 'Payload Too Large');
+      } on TimeoutException {
+        return Response(408, body: 'Request Timeout');
+      } on HttpException {
+        // The other device hung up.
+        return Response(400, body: 'Bad request');
+      }
+      return await handler(request.change(context: {_bodyKey: body}));
+    } finally {
+      _bytesInFlight -= received;
+    }
+  };
+
+  static const _bodyKey = 'clipboardss.body';
+
+  Uint8List _bodyOf(Request request) => request.context[_bodyKey]! as Uint8List;
+
+  dynamic _jsonOf(Request request) => jsonDecode(utf8.decode(_bodyOf(request)));
+
+  Future<void> start() async {
+    final ServerSocket socket;
+    try {
+      socket = await ServerSocket.bind(InternetAddress.anyIPv4, _requestedPort);
     } on SocketException catch (e) {
       throw ClipServerStartException(startErrorMessage(e));
     }
-    developer.log('Listening on port ${_server!.port}', name: 'ClipServer');
+    late final HttpServer server;
+    server = HttpServer.listenOn(
+      _LimitedServerSocket(
+        socket,
+        () => server.connectionsInfo().total < maxConnections,
+      ),
+    )..idleTimeout = const Duration(seconds: 30);
+    io.serveRequests(server, buildHandler());
+    _socket = socket;
+    _server = server;
+    developer.log('Listening on port ${server.port}', name: 'ClipServer');
   }
 
   Future<void> stop() async {
-    await _server?.close(force: true);
+    final socket = _socket;
+    final server = _server;
+    _socket = null;
     _server = null;
+    await socket?.close();
+    await server?.close(force: true);
   }
 
   Future<Response> _handlePairStart(Request request) async {
     try {
-      final body = await _readJsonCapped(request);
+      final body = _jsonOf(request);
 
       final initiatorId = body['deviceId'] as String;
       final initiatorName = body['deviceName'] as String;
@@ -213,8 +312,6 @@ class ClipServer {
     } on TypeError {
       // Missing or mistyped fields, e.g. a v1 start without `commitment`.
       return Response.forbidden('Rejected');
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
     } catch (e) {
       developer.log('Pair start error: $e', name: 'ClipServer');
       return Response.internalServerError(body: 'Internal error');
@@ -223,7 +320,7 @@ class ClipServer {
 
   Future<Response> _handlePairReveal(Request request) async {
     try {
-      final body = await _readJsonCapped(request);
+      final body = _jsonOf(request);
       final outcome = await pairingCoordinator.handlePairReveal(
         body['deviceId'] as String,
         body['ephemeralPublicKey'] as String,
@@ -240,8 +337,6 @@ class ClipServer {
         case PairRevealOutcome.invalid:
           return Response(400, body: 'Bad request');
       }
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
     } catch (e) {
       developer.log('Pair reveal error: ${e.runtimeType}', name: 'ClipServer');
       return Response(400, body: 'Bad request');
@@ -250,7 +345,7 @@ class ClipServer {
 
   Future<Response> _handlePairConfirm(Request request) async {
     try {
-      final body = await _readJsonCapped(request);
+      final body = _jsonOf(request);
 
       final initiatorId = body['deviceId'] as String;
       final proof = body['proof'] as String;
@@ -280,8 +375,6 @@ class ClipServer {
         case PairConfirmOutcome.rejected:
           return Response(401, body: 'Invalid proof');
       }
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
     } catch (e) {
       developer.log('Pair confirm error: $e', name: 'ClipServer');
       return Response(400, body: 'Bad request');
@@ -290,7 +383,7 @@ class ClipServer {
 
   Future<Response> _handlePing(Request request) async {
     try {
-      final envelope = ClipEnvelope.fromJson(await _readJsonCapped(request));
+      final envelope = ClipEnvelope.fromJson(_jsonOf(request));
       final (status, body) = await LivenessPing.respond(
         envelope: envelope,
         localDeviceId: identity.id,
@@ -309,8 +402,6 @@ class ClipServer {
         body: jsonEncode(body),
         headers: {'Content-Type': 'application/json'},
       );
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
     } catch (_) {
       return Response(400, body: jsonEncode({'status': 'error'}));
     }
@@ -318,7 +409,7 @@ class ClipServer {
 
   Future<Response> _handleClip(Request request) async {
     try {
-      final body = await _readJsonCapped(request);
+      final body = _jsonOf(request);
 
       final envelope = ClipEnvelope.fromJson(body);
       if (envelope.v != wireProtocolVersion) return _upgradeRequired();
@@ -365,8 +456,6 @@ class ClipServer {
       onClipReceived(payload, envelope.sourceDeviceId);
 
       return Response.ok('OK');
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
     } catch (e) {
       developer.log('Clip handle error: $e', name: 'ClipServer');
       return Response(400, body: 'Bad request');
@@ -395,7 +484,7 @@ class ClipServer {
     final receiver = fileReceiver;
     if (receiver == null) return Response.notFound('Not Found');
     try {
-      final envelope = ClipEnvelope.fromJson(await _readJsonCapped(request));
+      final envelope = ClipEnvelope.fromJson(_jsonOf(request));
       final result = await handler(receiver)(envelope);
       if (result.authenticated) {
         onAuthenticatedContact?.call(
@@ -404,8 +493,6 @@ class ClipServer {
         );
       }
       return _fileResponse(result);
-    } on BodyTooLargeException {
-      return _payloadTooLarge();
     } catch (e) {
       return Response(400, body: jsonEncode({'status': 'error'}));
     }
@@ -425,14 +512,9 @@ class ClipServer {
               '',
         ) ??
         -1;
-    // shelf has no body cap; enforce one manually (chunk plaintext + tag + slack).
-    final Uint8List body;
-    try {
-      body = await readBodyCapped(
-        request,
-        max: FileTransferConstants.chunkSize + 4096,
-      );
-    } on BodyTooLargeException {
+    final body = _bodyOf(request);
+    // Chunk plaintext, tag and some slack.
+    if (body.length > FileTransferConstants.chunkSize + 4096) {
       return _fileResponse(FileTransferResponse(400, {'status': 'tooLarge'}));
     }
     return _fileResponse(await receiver.handleChunk(transferId, index, body));

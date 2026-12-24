@@ -9,9 +9,11 @@ enum ClipDeliveryOutcome {
   needsUpdate,
   clockOutOfSync,
 
-  /// It answered, but could not take the clip: too large, unreadable, or an error
-  /// there.
+  /// It answered, but could not take the clip: unreadable, or an error there.
   rejected,
+
+  /// More than a request may hold, so it was not even sent.
+  tooLarge,
   unreachable;
 
   /// Why it did not arrive; null when it did.
@@ -22,6 +24,8 @@ enum ClipDeliveryOutcome {
     ClipDeliveryOutcome.needsUpdate => 'ClipboardSS needs an update there.',
     ClipDeliveryOutcome.clockOutOfSync => 'The clocks are out of sync.',
     ClipDeliveryOutcome.rejected => 'It could not be saved there.',
+    ClipDeliveryOutcome.tooLarge =>
+      'The clip is too large. Send it as a file instead.',
     ClipDeliveryOutcome.unreachable => 'It could not be reached.',
   };
 }

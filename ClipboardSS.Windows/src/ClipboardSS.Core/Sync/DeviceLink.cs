@@ -8,8 +8,10 @@ public enum ClipDeliveryOutcome
     Refused,
     NeedsUpdate,
     ClockOutOfSync,
-    /// <summary>It answered, but could not take the clip: too large, unreadable, or an error there.</summary>
+    /// <summary>It answered, but could not take the clip: unreadable, or an error there.</summary>
     Rejected,
+    /// <summary>More than a request may hold, so it was not even sent.</summary>
+    TooLarge,
     Unreachable,
 }
 
@@ -89,6 +91,7 @@ public static class DeviceStatuses
         ClipDeliveryOutcome.NeedsUpdate => "ClipboardSS needs an update there.",
         ClipDeliveryOutcome.ClockOutOfSync => "The clocks are out of sync.",
         ClipDeliveryOutcome.Rejected => "It could not be saved there.",
+        ClipDeliveryOutcome.TooLarge => "The clip is too large. Send it as a file instead.",
         ClipDeliveryOutcome.Unreachable => "It could not be reached.",
         _ => null,
     };

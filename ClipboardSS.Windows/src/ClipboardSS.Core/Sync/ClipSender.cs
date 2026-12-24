@@ -75,11 +75,13 @@ public sealed class ClipSender(
         try
         {
             var envelope = EnvelopeCrypto.Seal(payload, EnvelopePurpose.Clip, identity.Id, peer.Id, key);
+            var body = JsonSerializer.SerializeToUtf8Bytes(envelope, WireJson.Options);
+            if (body.Length > HttpCodec.MaxBodySize) return Ended(ClipDeliveryOutcome.TooLarge, $"{body.Length} bytes");
             var request = new HttpRequest(
                 "POST",
                 "/v1/clip",
                 new Dictionary<string, string> { ["Content-Type"] = "application/json" },
-                JsonSerializer.SerializeToUtf8Bytes(envelope, WireJson.Options));
+                body);
             var response = HttpCodec.ParseResponse(await transport.SendAsync(
                 HttpCodec.EncodeRequest(request, $"{peer.Host}:{peer.Port}"),
                 peer,

@@ -906,7 +906,7 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-class ReceivedClipTile extends StatelessWidget {
+class ReceivedClipTile extends StatefulWidget {
   final ClipPayload clip;
   final bool isProminent;
   final Future<void> Function(ClipPayload) onCopyImage;
@@ -921,11 +921,28 @@ class ReceivedClipTile extends StatelessWidget {
   });
 
   @override
+  State<ReceivedClipTile> createState() => _ReceivedClipTileState();
+}
+
+class _ReceivedClipTileState extends State<ReceivedClipTile> {
+  ClipPayload get clip => widget.clip;
+
+  /// Decoded once: new bytes would be a new image, loaded again, every time the
+  /// page is drawn.
+  late Uint8List? imageBytes = _decodeImage();
+
+  @override
+  void didUpdateWidget(ReceivedClipTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.clip != clip) imageBytes = _decodeImage();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final imageBytes = _imageBytes;
+    final imageBytes = this.imageBytes;
 
     return Card(
-      color: isProminent ? AppColors.latest : AppColors.panel,
+      color: widget.isProminent ? AppColors.latest : AppColors.panel,
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: () {
@@ -948,8 +965,8 @@ class ReceivedClipTile extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      clip.text ?? clip.previewText ?? 'Image Clip',
-                      maxLines: isProminent ? 4 : 2,
+                      clip.preview,
+                      maxLines: widget.isProminent ? 4 : 2,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         color: AppColors.text,
@@ -975,7 +992,7 @@ class ReceivedClipTile extends StatelessWidget {
                 clip: clip,
                 imageBytes: imageBytes,
                 onCopy: () => _copy(context, imageBytes),
-                onDelete: onDelete,
+                onDelete: widget.onDelete,
               ),
             ],
           ),
@@ -984,7 +1001,7 @@ class ReceivedClipTile extends StatelessWidget {
     );
   }
 
-  Uint8List? get _imageBytes {
+  Uint8List? _decodeImage() {
     final base64 = clip.imageBase64;
     if (clip.type != ClipType.image || base64 == null || base64.isEmpty) {
       return null;
@@ -1022,6 +1039,8 @@ class ReceivedClipTile extends StatelessWidget {
           imageBytes,
           width: 56,
           height: 56,
+          // Not the whole picture; twice the size, as the longer side is cropped.
+          cacheWidth: (112 * MediaQuery.devicePixelRatioOf(context)).round(),
           fit: BoxFit.cover,
           errorBuilder: (context, error, stackTrace) => const SizedBox(
             width: 56,
@@ -1053,7 +1072,7 @@ class ReceivedClipTile extends StatelessWidget {
     }
 
     if (imageBytes != null) {
-      await onCopyImage(clip);
+      await widget.onCopyImage(clip);
       return;
     }
 

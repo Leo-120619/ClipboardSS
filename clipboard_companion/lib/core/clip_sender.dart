@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
+import 'device_request.dart';
 import 'models.dart';
 import 'paired_device_store.dart';
 import 'crypto_utils.dart';
@@ -108,18 +109,16 @@ class ClipSender {
         recipientDeviceId: peer.id,
         pairKey: key,
       );
-      final response = await _client
-          .post(
-            Uri(
-              scheme: 'http',
-              host: peer.host,
-              port: peer.port,
-              path: '/v1/clip',
-            ),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(envelope.toJson()),
-          )
-          .timeout(requestTimeout);
+      final body = utf8.encode(jsonEncode(envelope.toJson()));
+      if (body.length > maxRequestBodySize) return ClipDeliveryOutcome.tooLarge;
+      final response = await requestDevice(
+        _client,
+        'POST',
+        Uri(scheme: 'http', host: peer.host, port: peer.port, path: '/v1/clip'),
+        headers: {'Content-Type': 'application/json'},
+        body: body,
+        timeout: requestTimeout,
+      );
       if (response.statusCode != 200) {
         developer.log(
           'Failed to send to ${peer.name}: ${response.statusCode}',

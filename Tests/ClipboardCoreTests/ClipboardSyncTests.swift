@@ -315,6 +315,21 @@ struct ClipboardSyncTests {
         #expect(deliveries == [ClipDelivery(deviceId: peerId, deviceName: "Phone", outcome: outcome)])
     }
 
+    @Test("a clip that no device would take in is not sent")
+    func clipTooLarge() async throws {
+        let pairedStore = try PairedDeviceStore(storageURL: try syncTemporaryDirectory().appendingPathComponent("keys.json"), keyStorage: FakePairKeyStorage())
+        let transport = FakePeerTransport()
+        let sender = ClipSender(identity: DeviceIdentity(id: UUID(), name: "Mac"), pairedStore: pairedStore, transport: transport, storageDirectory: try syncTemporaryDirectory())
+        let peerId = UUID()
+        try await pairedStore.addDevice(PairedDevice(id: peerId, name: "Phone"), key: SymmetricKey(size: .bits256))
+
+        let text = String(repeating: "a", count: HTTPCodec.maxBodySize * 3 / 4)
+        let clip = ClipItem(type: .text, createdAt: Date(), text: text, previewText: "a", contentHash: "123")
+        let deliveries = try await sender.broadcast(clip: clip, to: [Peer(id: peerId, name: "Phone", host: "10.0.0.1", port: 8080)])
+        #expect(ClipDelivery.message(deliveries) == "Not sent to Phone. The clip is too large. Send it as a file instead.")
+        #expect(transport.sentRequests.isEmpty)
+    }
+
     @Test("the user is told where a clip went, and where not and why")
     func deliveryMessage() {
         func message(_ outcomes: KeyValuePairs<String, ClipDeliveryOutcome>) -> String {

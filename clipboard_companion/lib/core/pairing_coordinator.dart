@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
+import 'device_request.dart';
 import 'models.dart';
 import 'paired_device_store.dart';
 import 'crypto_utils.dart';
@@ -566,13 +567,14 @@ class PairingCoordinator {
     String path,
     Map<String, dynamic> body,
     Duration timeout,
-  ) => _client
-      .post(
-        Uri.parse('http://${peer.host}:${peer.port}$path'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(body),
-      )
-      .timeout(timeout);
+  ) => requestDevice(
+    _client,
+    'POST',
+    Uri.parse('http://${peer.host}:${peer.port}$path'),
+    headers: {'Content-Type': 'application/json'},
+    body: jsonEncode(body),
+    timeout: timeout,
+  );
 }
 
 /// The single initiator that has sent `/v1/pair/start` against the hosted code.

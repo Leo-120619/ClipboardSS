@@ -36,6 +36,30 @@ class ClipPayload {
     required this.sourceDeviceName,
   });
 
+  /// How much of a text [preview] keeps. A list shows a few lines of it at most,
+  /// and laying out a long text takes seconds.
+  static const maxPreviewLength = 500;
+
+  /// What a list shows for this clip: the beginning of its text, on one line.
+  String get preview {
+    var line = (text ?? previewText ?? '').trimLeft();
+    if (line.length > maxPreviewLength) {
+      // Never half of a character that takes two places.
+      final last = line.codeUnitAt(maxPreviewLength - 1);
+      final isHalf = last >= 0xD800 && last < 0xDC00;
+      line = line.substring(0, maxPreviewLength - (isHalf ? 1 : 0));
+    }
+    line = line.trimRight().replaceAll('\n', ' ');
+    if (line.isNotEmpty) return line;
+    return type == ClipType.text ? 'Empty text' : 'Image';
+  }
+
+  /// How much memory its contents take up, roughly.
+  int get characters =>
+      (text?.length ?? 0) +
+      (imageBase64?.length ?? 0) +
+      (previewText?.length ?? 0);
+
   Map<String, dynamic> toJson() {
     return {
       'id': id,
@@ -45,15 +69,7 @@ class ClipPayload {
       'text': text,
       'imageBase64': imageBase64,
       'imageExtension': imageExtension,
-      'previewText':
-          previewText ??
-          (type == ClipType.text
-              ? (text != null
-                    ? (text!.length > 100
-                          ? '${text!.substring(0, 100)}...'
-                          : text!)
-                    : '')
-              : 'Image clip'),
+      'previewText': preview,
       'contentHash': contentHash,
       'sourceDeviceName': sourceDeviceName,
     };
@@ -73,6 +89,9 @@ class ClipPayload {
     );
   }
 }
+
+/// Largest request body a device accepts (mirrors the Mac and Windows HTTP codecs).
+const int maxRequestBodySize = 20 * 1024 * 1024;
 
 /// Envelope and discovery protocol version (mDNS TXT `v`, `/v1/id` `v`, envelope `v`).
 const int wireProtocolVersion = 2;

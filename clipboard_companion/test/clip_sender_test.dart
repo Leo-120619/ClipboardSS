@@ -316,6 +316,42 @@ void main() {
     );
   });
 
+  test('a clip that no device would take in is not sent', () async {
+    SharedPreferences.setMockInitialValues({});
+    final pairedStore = PairedDeviceStore(
+      await SharedPreferences.getInstance(),
+      keyStorage: FakePairKeyStorage(),
+    );
+    final peer = Peer(id: 'mac', name: 'Mac', host: '10.0.0.1', port: 51888);
+    await pairedStore.addDevice(
+      PairedDevice(id: peer.id, name: peer.name),
+      SecretKey(List<int>.filled(32, 1)),
+    );
+    var requests = 0;
+    final sender = ClipSender(
+      identity: DeviceIdentity(id: 'me', name: 'Android'),
+      pairedStore: pairedStore,
+      client: MockClient((_) async {
+        requests++;
+        return http.Response('Payload Too Large', 413);
+      }),
+    );
+    final clip = ClipPayload(
+      id: 'clip-1',
+      type: ClipType.text,
+      createdAt: DateTime(2026, 7, 8),
+      text: 'a' * (maxRequestBodySize * 3 ~/ 4),
+      contentHash: 'hash',
+      sourceDeviceName: 'Android',
+    );
+
+    expect(
+      (await sender.broadcast(clip, [peer])).message,
+      'Not sent to Mac. The clip is too large. Send it as a file instead.',
+    );
+    expect(requests, 0);
+  });
+
   test('says so when there is nothing to send to', () async {
     expect(const ClipSendSummary().message, contains('no device to send to'));
     expect(const ClipSendSummary.paused().message, contains('Sync is paused'));

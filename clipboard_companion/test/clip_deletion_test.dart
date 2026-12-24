@@ -48,6 +48,54 @@ void main() {
     expect(state.clips, isEmpty);
     expect(jsonDecode(prefs.getString('saved_clips')!), isEmpty);
   });
+
+  test('one saved clip that cannot be read does not lose the others', () async {
+    final saved = [
+      _clip('clip-1', 'First', DateTime.now()).toJson(),
+      {'id': 'damaged'},
+      'not a clip',
+      _clip('clip-2', 'Second', DateTime.now()).toJson(),
+    ];
+    SharedPreferences.setMockInitialValues({'saved_clips': jsonEncode(saved)});
+    final state = AppState();
+    await state.init(await SharedPreferences.getInstance());
+
+    expect(state.clips.map((clip) => clip.id), ['clip-1', 'clip-2']);
+  });
+
+  test('the oldest clips make room once there are too many', () async {
+    SharedPreferences.setMockInitialValues({});
+    final state = AppState();
+    await state.init(await SharedPreferences.getInstance());
+
+    for (var i = 0; i <= AppState.maxClips; i++) {
+      state.recordOutgoingClip(_clip('clip-$i', 'Text $i', DateTime.now()));
+    }
+
+    expect(state.clips, hasLength(AppState.maxClips));
+    expect(state.clips.first.id, 'clip-${AppState.maxClips}');
+    expect(state.clips.last.id, 'clip-1');
+  });
+
+  test('the oldest clips make room once they take up too much', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final state = AppState();
+    await state.init(prefs);
+    final half = 'a' * (AppState.maxClipCharacters ~/ 2);
+
+    state.recordOutgoingClip(_clip('small', 'Small', DateTime.now()));
+    state.recordOutgoingClip(_clip('half', half, DateTime.now()));
+    expect(state.clips.map((clip) => clip.id), ['half', 'small']);
+    state.recordOutgoingClip(_clip('other half', half, DateTime.now()));
+    expect(state.clips.map((clip) => clip.id), ['other half', 'half']);
+
+    // The newest stays, however large it is.
+    state.recordOutgoingClip(_clip('huge', half * 3, DateTime.now()));
+    expect(state.clips.map((clip) => clip.id), ['huge']);
+    // It is too large to be saved, though.
+    expect(jsonDecode(prefs.getString('saved_clips')!), isEmpty);
+  });
 }
 
 ClipPayload _clip(String id, String text, DateTime createdAt) {

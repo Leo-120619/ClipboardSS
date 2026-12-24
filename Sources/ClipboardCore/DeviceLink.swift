@@ -7,8 +7,10 @@ public enum ClipDeliveryOutcome: Int, CaseIterable, Sendable {
     case refused
     case needsUpdate
     case clockOutOfSync
-    /// It answered, but could not take the clip: too large, unreadable, or an error there.
+    /// It answered, but could not take the clip: unreadable, or an error there.
     case rejected
+    /// More than a request may hold, so it was not even sent.
+    case tooLarge
     case unreachable
 
     /// Why a clip did not arrive; nil when it did.
@@ -19,6 +21,7 @@ public enum ClipDeliveryOutcome: Int, CaseIterable, Sendable {
         case .needsUpdate: return "ClipboardSS needs an update there."
         case .clockOutOfSync: return "The clocks are out of sync."
         case .rejected: return "It could not be saved there."
+        case .tooLarge: return "The clip is too large. Send it as a file instead."
         case .unreachable: return "It could not be reached."
         }
     }

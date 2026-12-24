@@ -2,12 +2,12 @@ import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 import 'content_hasher.dart';
 import 'crypto_utils.dart';
+import 'device_request.dart';
 import 'file_transfer_crypto.dart';
 import 'file_transfer_models.dart';
 import 'models.dart';
@@ -278,13 +278,14 @@ class FileSender {
     );
     final http.Response response;
     try {
-      response = await _client
-          .post(
-            uri,
-            headers: {'Content-Type': contentType, ...headers},
-            body: body is Uint8List ? body : Uint8List.fromList(body),
-          )
-          .timeout(timeout ?? requestTimeout);
+      response = await requestDevice(
+        _client,
+        'POST',
+        uri,
+        headers: {'Content-Type': contentType, ...headers},
+        body: body,
+        timeout: timeout ?? requestTimeout,
+      );
     } on TimeoutException {
       throw _RequestTimeoutException(peer.name);
     }

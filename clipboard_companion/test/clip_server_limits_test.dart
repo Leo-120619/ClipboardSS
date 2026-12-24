@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:clipboard_companion/core/clip_server.dart';
 import 'package:clipboard_companion/core/file_receiver.dart';
@@ -32,7 +34,10 @@ void main() {
   const peerId = '6f9619ff-8b86-d011-b42d-00c04fc964ff';
   final key = SecretKey(List<int>.filled(32, 5));
 
-  Future<Handler> makeHandler({bool withReceiver = false}) async {
+  Future<ClipServer> makeServer({
+    bool withReceiver = false,
+    Duration requestDeadline = ClipServer.defaultRequestDeadline,
+  }) async {
     final store = await makePairedStore(peerId, key);
     final identity = DeviceIdentity(
       id: 'cccccccc-0000-0000-0000-000000000000',
@@ -54,8 +59,13 @@ void main() {
               destinationProvider: () => makeTempDir('dest'),
             )
           : null,
-    ).buildHandler();
+      port: 0,
+      requestDeadline: requestDeadline,
+    );
   }
+
+  Future<Handler> makeHandler({bool withReceiver = false}) async =>
+      (await makeServer(withReceiver: withReceiver)).buildHandler();
 
   Uri uri(String path) => Uri.parse('http://localhost$path');
 
@@ -88,7 +98,7 @@ void main() {
       );
 
       expect(response.statusCode, 413);
-      expect(body.pulled, 0);
+      expect(body.pulled, lessThanOrEqualTo(_chunk));
     },
   );
 
@@ -132,7 +142,7 @@ void main() {
   });
 
   test('readBodyCapped rejects a declared Content-Length over max', () async {
-    final body = _CountingBody(10);
+    final body = _CountingBody(10 * _chunk);
     await expectLater(
       readBodyCapped(
         Request(
@@ -145,8 +155,121 @@ void main() {
       ),
       throwsA(isA<BodyTooLargeException>()),
     );
-    expect(body.pulled, 0);
+    expect(body.pulled, lessThanOrEqualTo(_chunk));
   });
+
+  /// What the server answers to [request] until it closes the connection.
+  Future<String> exchange(ClipServer server, String request) async {
+    final socket = await Socket.connect('127.0.0.1', server.port);
+    // The server may hang up while the request is still being written.
+    socket.done.ignore();
+    socket.write(request);
+    final answer = <int>[];
+    try {
+      await socket.forEach(answer.addAll);
+    } on SocketException {
+      // Hung up.
+    }
+    return utf8.decode(answer);
+  }
+
+  test(
+    'a request that never ends is given up',
+    () async {
+      final server = await makeServer(
+        requestDeadline: const Duration(milliseconds: 100),
+      );
+      await server.start();
+      addTearDown(server.stop);
+
+      for (final path in ['/v1/clip', '/v1/id', '/elsewhere']) {
+        final answer = await exchange(
+          server,
+          'POST $path HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc',
+        );
+        expect(answer, startsWith('HTTP/1.1 408'), reason: path);
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 20)),
+  );
+
+  test(
+    'a request that is too long is told so without waiting for it',
+    () async {
+      final server = await makeServer();
+      await server.start();
+      addTearDown(server.stop);
+
+      final head = 'POST /v1/clip HTTP/1.1\r\nHost: x\r\n';
+      expect(
+        await exchange(server, '${head}Content-Length: 99999999\r\n\r\nabc'),
+        startsWith('HTTP/1.1 413'),
+      );
+      // One byte too many, and no end.
+      final most = '${_cap.toRadixString(16)}\r\n${'a' * _cap}\r\n';
+      expect(
+        await exchange(
+          server,
+          '${head}Transfer-Encoding: chunked\r\n\r\n${most}1\r\na\r\n',
+        ),
+        startsWith('HTTP/1.1 413'),
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 20)),
+  );
+
+  test('requests being received share a limited amount of memory', () async {
+    final handler = await makeHandler();
+    final waiting = Completer<void>();
+    addTearDown(waiting.complete);
+    // As large as a request may be, but its end does not arrive.
+    Stream<List<int>> unfinished(Completer<void> isIn) async* {
+      yield* _CountingBody(_cap).stream();
+      isIn.complete();
+      await waiting.future;
+    }
+
+    Request clip(Object body) => Request('POST', uri('/v1/clip'), body: body);
+    for (var i = 0; i < ClipServer.maxBytesInFlight ~/ _cap; i++) {
+      final isIn = Completer<void>();
+      unawaited(Future.sync(() => handler(clip(unfinished(isIn)))));
+      await isIn.future;
+    }
+
+    final refused = await handler(clip(_CountingBody(_cap).stream()));
+    expect(refused.statusCode, 413);
+    // What the refused one took up is free again.
+    expect((await handler(clip('{}'))).statusCode, 400);
+  });
+
+  test(
+    'more connections than any device needs are closed',
+    () async {
+      final server = await makeServer();
+      await server.start();
+      addTearDown(server.stop);
+      Future<Socket> connect() => Socket.connect('127.0.0.1', server.port);
+
+      final open = [
+        for (var i = 0; i < ClipServer.maxConnections; i++) await connect(),
+      ];
+      expect(await (await connect()).isEmpty, isTrue);
+
+      // There is room again once the others are gone.
+      for (final socket in open) {
+        socket.destroy();
+      }
+      String answer;
+      do {
+        answer = await exchange(
+          server,
+          'GET /v1/id HTTP/1.1\r\nConnection: close\r\n\r\n',
+        );
+      } while (answer.isEmpty);
+      expect(answer, startsWith('HTTP/1.1 200'));
+    },
+    timeout: const Timeout(Duration(seconds: 20)),
+  );
 
   group('error bodies do not echo exception text', () {
     for (final (path, status) in [

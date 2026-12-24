@@ -70,7 +70,60 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.byIcon(Icons.delete_outline_rounded), findsOneWidget);
   });
+
+  testWidgets('a clip shows the beginning of a long text', (tester) async {
+    await tester.pumpWidget(
+      _tile(
+        ClipPayload(
+          id: 'text-1',
+          type: ClipType.text,
+          createdAt: DateTime.now(),
+          text: '\n\n  Beginning\nof the text${'a' * 5000000}',
+          contentHash: 'text-hash',
+          sourceDeviceName: 'Mac',
+        ),
+      ),
+    );
+
+    final shown = tester.widget<Text>(find.textContaining('Beginning')).data!;
+    expect(shown, startsWith('Beginning of the text'));
+    expect(shown.length, ClipPayload.maxPreviewLength);
+  });
+
+  testWidgets('an image is not loaded again when the page is drawn again', (
+    tester,
+  ) async {
+    final clip = ClipPayload(
+      id: 'image-1',
+      type: ClipType.image,
+      createdAt: DateTime.now(),
+      imageBase64: base64Encode(_onePixelPng),
+      contentHash: 'image-hash',
+      sourceDeviceName: 'Mac',
+    );
+    // What the image cache knows the picture by.
+    Future<Object> shown() => tester
+        .widget<Image>(find.byType(Image))
+        .image
+        .obtainKey(ImageConfiguration.empty);
+
+    await tester.pumpWidget(_tile(clip));
+    final before = await shown();
+    await tester.pumpWidget(_tile(clip));
+    expect(await shown(), before);
+  });
 }
+
+Widget _tile(ClipPayload clip) => MaterialApp(
+  theme: ThemeData.dark(useMaterial3: true),
+  home: Scaffold(
+    body: ReceivedClipTile(
+      clip: clip,
+      onCopyImage: (_) async {},
+      onDelete: () {},
+    ),
+  ),
+);
 
 const _onePixelPng = <int>[
   0x89,

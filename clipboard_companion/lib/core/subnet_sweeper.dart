@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'device_request.dart';
 import 'models.dart';
 import 'sweep_interfaces.dart';
 
@@ -79,9 +80,12 @@ class SubnetSweeper {
     final effectiveClient = client ?? http.Client();
     final shouldClose = client == null;
     try {
-      final response = await effectiveClient
-          .get(Uri(scheme: 'http', host: host, port: fixedPort, path: '/v1/id'))
-          .timeout(timeout);
+      final response = await requestDevice(
+        effectiveClient,
+        'GET',
+        Uri(scheme: 'http', host: host, port: fixedPort, path: '/v1/id'),
+        timeout: timeout,
+      );
       if (response.statusCode != 200) return null;
 
       final body = jsonDecode(response.body);
@@ -116,13 +120,14 @@ class SubnetSweeper {
     final effectiveClient = client ?? http.Client();
     final shouldClose = client == null;
     try {
-      final response = await effectiveClient
-          .post(
-            Uri(scheme: 'http', host: host, port: fixedPort, path: '/v1/ping'),
-            headers: {'Content-Type': 'application/json'},
-            body: body,
-          )
-          .timeout(timeout);
+      final response = await requestDevice(
+        effectiveClient,
+        'POST',
+        Uri(scheme: 'http', host: host, port: fixedPort, path: '/v1/ping'),
+        headers: {'Content-Type': 'application/json'},
+        body: body,
+        timeout: timeout,
+      );
       return (response.statusCode, response.body);
     } catch (_) {
       return null;

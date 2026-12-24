@@ -436,6 +436,11 @@ class AppState extends ChangeNotifier {
   static const _activityKey = 'device_activity';
   static const _deviceNameKey = 'device_name';
   static const _maxPersistedClipBytes = 4 * 1024 * 1024;
+
+  /// The list keeps at most this many clips, and at most this much of them in
+  /// memory (see [ClipPayload.characters]).
+  static const maxClips = 500;
+  static const maxClipCharacters = 64 * 1024 * 1024;
   List<ClipPayload> clips = [];
 
   /// Invoked after an incoming clip is stored. Desktop uses this to write
@@ -730,9 +735,22 @@ class AppState extends ChangeNotifier {
     _discoveryRunning = true;
   }
 
+  /// Puts [clip] on top of the list. The oldest ones make room for it.
+  void _addClip(ClipPayload clip) {
+    clips.insert(0, clip);
+    var characters = clip.characters;
+    for (var i = 1; i < clips.length; i++) {
+      characters += clips[i].characters;
+      if (i == maxClips || characters > maxClipCharacters) {
+        clips.length = i;
+        break;
+      }
+    }
+    unawaited(_saveClips());
+  }
+
   void _receiveClip(ClipPayload payload, String sourceDeviceId) {
-    clips.insert(0, payload);
-    _saveClips();
+    _addClip(payload);
     final now = _now();
     activity.add(
       _clipActivity(
@@ -1270,8 +1288,7 @@ class AppState extends ChangeNotifier {
   /// there (re-sending an existing clip).
   void recordOutgoingClip(ClipPayload clip) {
     if (clips.any((existing) => existing.id == clip.id)) return;
-    clips.insert(0, clip);
-    _saveClips();
+    _addClip(clip);
     notifyListeners();
   }
 
@@ -1650,27 +1667,25 @@ class AppState extends ChangeNotifier {
   }
 
   void _loadClips() {
-    final clipsJson = _prefs.getString(_clipsKey);
-    if (clipsJson != null) {
+    Object? saved;
+    try {
+      saved = jsonDecode(_prefs.getString(_clipsKey) ?? '[]');
+    } on FormatException {
+      saved = null;
+    }
+    if (saved is! List) return;
+    clips = [];
+    final now = DateTime.now();
+    for (final entry in saved) {
       try {
-        final List<dynamic> decoded = jsonDecode(clipsJson);
-        final loadedClips = decoded
-            .map((e) => ClipPayload.fromJson(e as Map<String, dynamic>))
-            .toList();
-
-        final now = DateTime.now();
-        clips = loadedClips.where((clip) {
-          return now.difference(clip.createdAt).inDays < 7;
-        }).toList();
-
-        if (clips.length != loadedClips.length) {
-          _saveClips();
-        }
+        final clip = ClipPayload.fromJson(entry as Map<String, dynamic>);
+        if (now.difference(clip.createdAt).inDays < 7) clips.add(clip);
       } catch (e) {
-        debugPrint('Error loading clips: $e');
-        clips = [];
+        // Only this clip is lost.
+        debugPrint('Could not load a clip: ${e.runtimeType}');
       }
     }
+    if (clips.length != saved.length) unawaited(_saveClips());
   }
 
   void _loadActivity() {
@@ -1697,18 +1712,16 @@ class AppState extends ChangeNotifier {
   Future<void> _saveClips() async {
     final now = DateTime.now();
     clips.removeWhere((clip) => now.difference(clip.createdAt).inDays >= 7);
-    final persisted = <Map<String, dynamic>>[];
-    var persistedBytes = 2;
+    final persisted = <String>[];
+    var room = _maxPersistedClipBytes - 2;
     for (final clip in clips) {
+      if (clip.characters > room) continue;
       final encoded = jsonEncode(clip.toJson());
-      if (persistedBytes + encoded.length > _maxPersistedClipBytes) {
-        continue;
-      }
-      persisted.add(clip.toJson());
-      persistedBytes += encoded.length + 1;
+      if (encoded.length > room) continue;
+      persisted.add(encoded);
+      room -= encoded.length + 1;
     }
-    final clipsJson = jsonEncode(persisted);
-    await _prefs.setString(_clipsKey, clipsJson);
+    await _prefs.setString(_clipsKey, '[${persisted.join(',')}]');
   }
 
   @override

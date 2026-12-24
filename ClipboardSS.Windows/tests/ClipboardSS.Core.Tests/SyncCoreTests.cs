@@ -281,6 +281,26 @@ public sealed class SyncCoreTests
     }
 
     [Fact]
+    public async Task AClipThatNoDeviceWouldTakeInIsNotSent()
+    {
+        using var directory = new TemporaryDirectory();
+        var pairedStore = new PairedDeviceStore(
+            System.IO.Path.Combine(directory.Path, "paired.json"),
+            new InMemoryPairKeyStorage());
+        var peerId = Guid.NewGuid();
+        pairedStore.AddDevice(new PairedDevice(peerId, "Phone"), Enumerable.Repeat((byte)9, 32).ToArray());
+        var transport = new FakePeerTransport();
+        var sender = new ClipSender(new DeviceIdentity(Guid.NewGuid(), "Windows"), pairedStore, transport, directory.Path);
+        var clip = new ClipStore(directory.Path).AddText(new string('a', HttpCodec.MaxBodySize / 4 * 3));
+
+        var result = await sender.BroadcastAsync(
+            clip, [new Peer(peerId, "Phone", "10.0.0.3", 51888)], TestContext.Current.CancellationToken);
+
+        Assert.Equal("Not sent to Phone. The clip is too large. Send it as a file instead.", ClipDelivery.Message(result));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Fact]
     public void ASendIsSummedUpInWords()
     {
         static ClipDelivery To(string name, ClipDeliveryOutcome outcome) => new(Guid.NewGuid(), name, outcome);
