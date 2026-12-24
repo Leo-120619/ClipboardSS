@@ -27,4 +27,18 @@ public readonly record struct RectD(double X, double Y, double Width, double Hei
             ? null
             : new RectD(minX, minY, maxX - minX, maxY - minY);
     }
+
+    public RectD Union(RectD other)
+    {
+        var minX = Math.Min(MinX, other.MinX);
+        var minY = Math.Min(MinY, other.MinY);
+        return new RectD(minX, minY, Math.Max(MaxX, other.MaxX) - minX, Math.Max(MaxY, other.MaxY) - minY);
+    }
+
+    /// <summary>How much of the narrower one's width both cover, from 0 to 1.</summary>
+    public double SharedWidth(RectD other)
+    {
+        var narrower = Math.Min(NormalizedWidth, other.NormalizedWidth);
+        return narrower > 0 ? Math.Max(0, Math.Min(MaxX, other.MaxX) - Math.Max(MinX, other.MinX)) / narrower : 0;
+    }
 }

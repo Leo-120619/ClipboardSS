@@ -23,15 +23,20 @@ public sealed record ScreenTextBlock
     public PointD Center => Bounds.Center;
 }
 
+/// <summary>The words found on the screen, and which of them are selected. Mirrors ScreenTextSelectionState.swift.</summary>
 public sealed class ScreenTextSelectionState
 {
+    /// <summary>The text area each word belongs to, by id.</summary>
+    private readonly Dictionary<string, TextRegion> _regions;
+
     public ScreenTextSelectionState(
         IEnumerable<ScreenTextBlock> blocks,
         IEnumerable<string>? selectedIds = null,
         string? anchorId = null,
         ScreenTextJoinMode joinMode = ScreenTextJoinMode.Lines)
     {
-        Blocks = AssignLineIdsIfNeeded(SortedForReading(Deduplicated(blocks))).ToArray();
+        Blocks = OrderedForReading(Deduplicated(blocks));
+        _regions = FindRegions(Blocks);
         SelectedIds = selectedIds?.ToHashSet(StringComparer.Ordinal)
             ?? new HashSet<string>(StringComparer.Ordinal);
         AnchorId = anchorId;
@@ -51,7 +56,7 @@ public sealed class ScreenTextSelectionState
     public static string JoinedText(
         IEnumerable<ScreenTextBlock> blocks,
         ScreenTextJoinMode mode) =>
-        Join(AssignLineIdsIfNeeded(SortedForReading(Deduplicated(blocks))), mode);
+        Join(OrderedForReading(Deduplicated(blocks)), mode);
 
     public void Toggle(string id)
     {
@@ -70,22 +75,14 @@ public sealed class ScreenTextSelectionState
 
     public void Extend(string id)
     {
-        var anchor = AnchorId ?? SelectedIds.FirstOrDefault();
-        if (anchor is null)
+        if ((AnchorId ?? SelectedIds.FirstOrDefault()) is not { } anchor)
         {
             Select(id);
-            return;
         }
-
-        var startIndex = IndexOf(anchor);
-        var endIndex = IndexOf(id);
-        if (startIndex < 0 || endIndex < 0)
+        else if (Find(anchor) is { } start && Find(id) is { } end)
         {
-            return;
+            SelectRange(start, end.Center);
         }
-
-        SelectIndexRange(startIndex, endIndex);
-        AnchorId = anchor;
     }
 
     public void SelectLine(string id)
@@ -126,41 +123,84 @@ public sealed class ScreenTextSelectionState
 
     public void SelectRange(PointD startPoint, PointD endPoint)
     {
-        if (Blocks.Count == 0)
+        if (Closest(startPoint, Blocks) is { } start)
         {
-            return;
+            SelectRange(start, endPoint);
         }
-
-        var start = NearestBlock(startPoint);
-        var end = NearestBlock(endPoint);
-        if (start is null || end is null)
-        {
-            return;
-        }
-
-        SelectIndexRange(IndexOf(start.Id), IndexOf(end.Id));
-        AnchorId = start.Id;
     }
 
     public void ExtendRange(PointD endPoint)
     {
-        var anchor = AnchorId ?? SelectedIds.FirstOrDefault();
-        var end = NearestBlock(endPoint);
-        if (anchor is null || end is null)
+        if ((AnchorId ?? SelectedIds.FirstOrDefault()) is { } anchor && Find(anchor) is { } start)
         {
-            return;
+            SelectRange(start, endPoint);
         }
-
-        var startIndex = IndexOf(anchor);
-        var endIndex = IndexOf(end.Id);
-        if (startIndex < 0 || endIndex < 0)
-        {
-            return;
-        }
-
-        SelectIndexRange(startIndex, endIndex);
-        AnchorId = anchor;
     }
+
+    /// <summary>
+    /// Selects the text from <paramref name="start"/> to the word closest to <paramref name="point"/>, in reading
+    /// order. It can run on into the text above or below, such as the next paragraph, but not into the text
+    /// beside it: another column or window.
+    /// </summary>
+    private void SelectRange(ScreenTextBlock start, PointD point)
+    {
+        var first = _regions[start.Id];
+        if (Closest(point, InColumnOf(first)) is not { } end)
+        {
+            return;
+        }
+
+        var last = _regions[end.Id];
+        var area = first == last ? In(first) : InColumnOf(first).Intersect(InColumnOf(last));
+        var ids = area.Select(block => block.Id).ToList();
+        var (from, to) = (ids.IndexOf(start.Id), ids.IndexOf(end.Id));
+        SelectedIds = ids.Skip(Math.Min(from, to)).Take(Math.Abs(to - from) + 1).ToHashSet(StringComparer.Ordinal);
+        AnchorId = start.Id;
+    }
+
+    private ScreenTextBlock? Find(string id) => Blocks.FirstOrDefault(block => block.Id == id);
+    private ScreenTextBlock[] In(TextRegion region) => Blocks.Where(block => _regions[block.Id] == region).ToArray();
+    private ScreenTextBlock[] InColumnOf(TextRegion region) => Blocks.Where(block => _regions[block.Id].SharesColumn(region)).ToArray();
+
+    /// <summary>
+    /// The word a drag means at <paramref name="point"/>. Beside the text that is the end of the line at that
+    /// height, even if a longer line above or below it ends closer.
+    /// </summary>
+    private ScreenTextBlock? Closest(PointD point, IReadOnlyList<ScreenTextBlock> blocks)
+    {
+        if (blocks.Where(block => block.Bounds.Contains(point)).MinBy(block => SquaredDistance(point, block.Center)) is { } hit)
+        {
+            return hit;
+        }
+
+        if (blocks.MinBy(block => SquaredDistance(point, block.Bounds)) is not { } nearest)
+        {
+            return null;
+        }
+
+        var region = In(_regions[nearest.Id]);
+        var lines = region.GroupBy(LineKey).ToDictionary(line => line.Key, BoundsOf);
+        return region.MinBy(block =>
+        {
+            var line = lines[LineKey(block)];
+            // A step up or down counts like 50 to the side.
+            var distance = Gap(point.X, block.Bounds.MinX, block.Bounds.MaxX) + (50 * Gap(point.Y, line.MinY, line.MaxY));
+            return (distance, SquaredDistance(point, block.Bounds));
+        });
+    }
+
+    private static double SquaredDistance(PointD point, PointD other) => SquaredDistance(point, new RectD(other.X, other.Y, 0, 0));
+
+    /// <summary>Up and down count three times, since a line runs sideways.</summary>
+    private static double SquaredDistance(PointD point, RectD bounds)
+    {
+        var deltaX = Gap(point.X, bounds.MinX, bounds.MaxX);
+        var deltaY = 3 * Gap(point.Y, bounds.MinY, bounds.MaxY);
+        return (deltaX * deltaX) + (deltaY * deltaY);
+    }
+
+    /// <summary>How far a value is outside a range.</summary>
+    private static double Gap(double value, double lower, double upper) => Math.Max(0, Math.Max(lower - value, value - upper));
 
     public static IReadOnlyList<ScreenTextBlock> Deduplicated(IEnumerable<ScreenTextBlock> blocks)
     {
@@ -174,7 +214,8 @@ public sealed class ScreenTextSelectionState
             }
         }
 
-        return SortedForReading(accepted);
+        accepted.Sort(StrictPositionComparer.Instance);
+        return accepted;
     }
 
     private static string Join(IEnumerable<ScreenTextBlock> blocks, ScreenTextJoinMode mode)
@@ -210,46 +251,135 @@ public sealed class ScreenTextSelectionState
         return result.ToString();
     }
 
-    /// <summary>
-    /// Buckets each display's blocks into lines, then sorts strictly by (display, line, x, id).
-    /// A tolerance-based comparer is intransitive (a≈b, b≈c, a≠c), which made the order depend
-    /// on the input order.
-    /// </summary>
-    private static IReadOnlyList<ScreenTextBlock> SortedForReading(IEnumerable<ScreenTextBlock> blocks) =>
-        blocks.GroupBy(block => block.DisplayId)
-            .OrderBy(group => group.Key)
-            .SelectMany(group => LineBuckets(group, block => block)
-                .OrderBy(item => item.Line)
-                .ThenBy(item => item.Item.Bounds.MinX)
-                .ThenBy(item => item.Item.Id, StringComparer.Ordinal)
-                .Select(item => item.Item))
-            .ToArray();
-
-    /// <summary>
-    /// Assigns a line index to blocks of one display: walking top to bottom, a block starts a new
-    /// line when its top is further than half a line height (at least 4 px) from the line's top.
-    /// </summary>
-    private static IEnumerable<(T Item, int Line)> LineBuckets<T>(IEnumerable<T> sameDisplay, Func<T, ScreenTextBlock> blockOf)
+    /// <summary>Orders blocks top to bottom by line, then left to right within each line.</summary>
+    private static ScreenTextBlock[] OrderedForReading(IReadOnlyList<ScreenTextBlock> blocks)
     {
-        var lineIndex = 0;
-        var lineMinY = double.NegativeInfinity;
-        var lineHeight = 0d;
-        foreach (var item in sameDisplay.OrderBy(blockOf, StrictPositionComparer.Instance))
+        var lined = WithLines(blocks);
+        var lineTops = lined.GroupBy(LineKey).ToDictionary(line => line.Key, line => line.Min(block => block.Bounds.MinY));
+        return lined
+            .OrderBy(block => block.DisplayId)
+            .ThenBy(block => lineTops[LineKey(block)])
+            .ThenBy(block => LineKey(block).LineId, StringComparer.Ordinal)
+            .ThenBy(block => block.Bounds.MinX)
+            .ThenBy(block => block.Id, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private static (uint DisplayId, string LineId) LineKey(ScreenTextBlock block) => (block.DisplayId, block.LineId ?? block.Id);
+
+    /// <summary>
+    /// Puts blocks without a line into lines by their vertical center. Blocks that already have one, such as
+    /// the words of one recognized line, keep it.
+    /// </summary>
+    private static List<ScreenTextBlock> WithLines(IReadOnlyList<ScreenTextBlock> blocks)
+    {
+        var lined = blocks.Where(block => block.LineId is not null).ToList();
+        foreach (var display in blocks.Where(block => block.LineId is null).GroupBy(block => block.DisplayId))
         {
-            var block = blockOf(item);
-            var threshold = Math.Max(4, Math.Min(block.Bounds.NormalizedHeight, lineHeight) * 0.5);
-            if (Math.Abs(block.Bounds.MinY - lineMinY) > threshold)
+            var line = 0;
+            double center = 0, height = 0;
+            foreach (var block in display.OrderBy(block => block.Center.Y).ThenBy(block => block.Bounds.MinX))
             {
-                lineIndex += 1;
-                lineMinY = block.Bounds.MinY;
-                lineHeight = block.Bounds.NormalizedHeight;
+                var bounds = block.Bounds;
+                // The same line when it shares 40% of the smaller height with it, which allows for mixed
+                // font sizes and slight drift.
+                var shared = Math.Min(bounds.MaxY, center + (height / 2)) - Math.Max(bounds.MinY, center - (height / 2));
+                var smallerHeight = Math.Min(bounds.NormalizedHeight, height);
+                if (smallerHeight > 0 && shared / smallerHeight >= 0.4)
+                {
+                    center = (center + bounds.Center.Y) / 2;
+                    height = (height + bounds.NormalizedHeight) / 2;
+                }
+                else
+                {
+                    line += 1;
+                    center = bounds.Center.Y;
+                    height = bounds.NormalizedHeight;
+                }
+
+                lined.Add(block with { LineId = $"{display.Key}:{line}" });
             }
-            else
+        }
+
+        return lined;
+    }
+
+    /// <summary>
+    /// Finds the text areas, such as the columns of a page or windows next to each other. An area is made of
+    /// pieces of lines that lie closely above one another.
+    /// </summary>
+    private static Dictionary<string, TextRegion> FindRegions(IReadOnlyList<ScreenTextBlock> blocks)
+    {
+        var regions = new Dictionary<string, TextRegion>(StringComparer.Ordinal);
+        var left = blocks.GroupBy(LineKey).SelectMany(Fragments).ToList();
+        while (left.Count > 0)
+        {
+            var fragments = new List<LineFragment> { left[0] };
+            left.RemoveAt(0);
+            // Grows while pieces that belong to it are added.
+            for (var index = 0; index < fragments.Count; index++)
             {
-                lineHeight = (lineHeight + block.Bounds.NormalizedHeight) / 2;
+                var fragment = fragments[index];
+                fragments.AddRange(left.Where(fragment.IsNextTo));
+                left.RemoveAll(fragment.IsNextTo);
             }
 
-            yield return (item, lineIndex);
+            var members = fragments.SelectMany(fragment => fragment.Blocks).ToArray();
+            var region = new TextRegion(members[0].DisplayId, BoundsOf(members));
+            foreach (var block in members)
+            {
+                regions[block.Id] = region;
+            }
+        }
+
+        return regions;
+    }
+
+    /// <summary>The pieces of a line between which there is more than a space.</summary>
+    private static IEnumerable<LineFragment> Fragments(IEnumerable<ScreenTextBlock> line)
+    {
+        var piece = new List<ScreenTextBlock>();
+        foreach (var block in line.OrderBy(block => block.Bounds.MinX))
+        {
+            if (piece.Count > 0
+                && block.Bounds.MinX - piece[^1].Bounds.MaxX > Math.Max(24, block.Bounds.NormalizedHeight * 1.5))
+            {
+                yield return new LineFragment(piece);
+                piece = [];
+            }
+
+            piece.Add(block);
+        }
+
+        yield return new LineFragment(piece);
+    }
+
+    private static RectD BoundsOf(IEnumerable<ScreenTextBlock> blocks) =>
+        blocks.Select(block => block.Bounds).Aggregate((bounds, next) => bounds.Union(next));
+
+    private sealed record TextRegion(uint DisplayId, RectD Bounds)
+    {
+        /// <summary>Whether the two lie above one another rather than side by side.</summary>
+        public bool SharesColumn(TextRegion other) =>
+            DisplayId == other.DisplayId && (Bounds == other.Bounds || Bounds.SharedWidth(other.Bounds) >= 0.2);
+    }
+
+    private sealed class LineFragment(IReadOnlyList<ScreenTextBlock> blocks)
+    {
+        private readonly RectD _bounds = BoundsOf(blocks);
+        public IReadOnlyList<ScreenTextBlock> Blocks => blocks;
+
+        /// <summary>Whether the two are pieces of neighbouring lines of the same text.</summary>
+        public bool IsNextTo(LineFragment other)
+        {
+            var (display, line) = LineKey(blocks[0]);
+            var (otherDisplay, otherLine) = LineKey(other.Blocks[0]);
+            var height = Math.Max(_bounds.NormalizedHeight, other._bounds.NormalizedHeight);
+            var gap = Math.Max(_bounds.MinY, other._bounds.MinY) - Math.Min(_bounds.MaxY, other._bounds.MaxY);
+            return display == otherDisplay && line != otherLine
+                && gap <= Math.Max(24, height * 1.5)
+                && (_bounds.SharedWidth(other._bounds) >= 0.2
+                    || Math.Abs(_bounds.MinX - other._bounds.MinX) <= Math.Max(36, height * 2));
         }
     }
 
@@ -265,8 +395,9 @@ public sealed class ScreenTextSelectionState
             return IntersectionOverUnion(existing.Bounds, candidate.Bounds) >= 0.5;
         }
 
-        return Normalize(existing.Text) == Normalize(candidate.Text)
-            && OverlapRatio(existing.Bounds, candidate.Bounds) >= 0.6;
+        // The texts last: almost no pair gets that far.
+        return OverlapRatio(existing.Bounds, candidate.Bounds) >= 0.6
+            && Normalize(existing.Text) == Normalize(candidate.Text);
     }
 
     private static string Normalize(string text) =>
@@ -291,58 +422,6 @@ public sealed class ScreenTextSelectionState
 
         var unionArea = left.Area + right.Area - intersection.Value.Area;
         return unionArea <= 0 ? 0 : intersection.Value.Area / unionArea;
-    }
-
-    private static IReadOnlyList<ScreenTextBlock> AssignLineIdsIfNeeded(
-        IReadOnlyList<ScreenTextBlock> blocks)
-    {
-        if (!blocks.Any(block => block.LineId is null))
-        {
-            return blocks;
-        }
-
-        var assigned = new ScreenTextBlock[blocks.Count];
-        foreach (var group in blocks.Select((block, index) => (Block: block, Index: index))
-                     .GroupBy(item => item.Block.DisplayId))
-        {
-            foreach (var ((block, originalIndex), lineIndex) in LineBuckets(group, item => item.Block))
-            {
-                var updated = block with { };
-                updated.LineId ??= $"{group.Key}:{lineIndex}";
-                assigned[originalIndex] = updated;
-            }
-        }
-
-        return assigned;
-    }
-
-    private ScreenTextBlock? NearestBlock(PointD point) => Blocks.MinBy(block =>
-    {
-        var deltaX = block.Center.X - point.X;
-        var deltaY = block.Center.Y - point.Y;
-        return (deltaX * deltaX) + (deltaY * deltaY);
-    });
-
-    private int IndexOf(string id)
-    {
-        for (var index = 0; index < Blocks.Count; index++)
-        {
-            if (Blocks[index].Id == id)
-            {
-                return index;
-            }
-        }
-
-        return -1;
-    }
-
-    private void SelectIndexRange(int startIndex, int endIndex)
-    {
-        var lower = Math.Min(startIndex, endIndex);
-        var upper = Math.Max(startIndex, endIndex);
-        SelectedIds = Blocks.Skip(lower).Take(upper - lower + 1)
-            .Select(block => block.Id)
-            .ToHashSet(StringComparer.Ordinal);
     }
 
     private sealed class SourcePreferredComparer : IComparer<ScreenTextBlock>

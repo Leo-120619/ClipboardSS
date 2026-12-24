@@ -8,7 +8,8 @@ using Windows.Storage.Streams;
 
 namespace ClipboardSS.App.Capture;
 
-public sealed record OcrWordBlock(string Id, string Text, RectD Bounds);
+/// <param name="Line">The number of the recognized line it is part of.</param>
+public sealed record OcrWordBlock(string Id, string Text, RectD Bounds, int Line);
 
 public sealed class OcrUnavailableException : InvalidOperationException
 {
@@ -30,7 +31,7 @@ public sealed class OcrService
     public async Task<IReadOnlyList<OcrWordBlock>> RecognizeWordsAsync(byte[] pngData)
     {
         var result = await RecognizeAsync(pngData);
-        return result.Lines.SelectMany(line => line.Words.Select(word =>
+        return result.Lines.SelectMany((line, index) => line.Words.Select(word =>
         {
             var bounds = word.BoundingRect;
             return new OcrWordBlock(
@@ -40,7 +41,8 @@ public sealed class OcrService
                     bounds.X * result.ScaleX,
                     bounds.Y * result.ScaleY,
                     bounds.Width * result.ScaleX,
-                    bounds.Height * result.ScaleY));
+                    bounds.Height * result.ScaleY),
+                index);
         })).ToArray();
     }
 

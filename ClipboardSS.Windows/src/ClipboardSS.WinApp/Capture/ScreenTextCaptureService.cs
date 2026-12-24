@@ -46,6 +46,7 @@ public sealed class ScreenTextCaptureService
                     word.Bounds.Height),
                 DisplayId = displayId,
                 Source = ScreenTextSource.Ocr,
+                LineId = $"{displayId}:{word.Line}",
             }));
         }
 

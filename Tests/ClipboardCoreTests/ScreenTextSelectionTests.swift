@@ -123,6 +123,54 @@ struct ScreenTextSelectionTests {
         #expect(selection.selectedText == "First line\nSecond line\nThird line")
     }
 
+    @Test("a selection runs on into the next paragraph, but not into the text beside it")
+    func selectionCrossesGapsBetweenParagraphs() {
+        var selection = ScreenTextSelectionState(blocks: [
+            word("Title", x: 20, y: 0, width: 600),
+            word("Side", x: 20, y: 60, width: 100),
+            word("Intro", x: 300, y: 60, width: 60),
+            word("text", x: 370, y: 60, width: 120),
+            word("bar", x: 20, y: 120, width: 100),
+            word("More", x: 300, y: 120, width: 50),
+            word("words", x: 360, y: 120, width: 60)
+        ])
+
+        selection.selectRange(from: CGPoint(x: 310, y: 69), to: CGPoint(x: 320, y: 129))
+        #expect(selection.selectedText == "Intro text\nMore")
+
+        // Over the sidebar.
+        selection.selectRange(from: CGPoint(x: 310, y: 69), to: CGPoint(x: 60, y: 129))
+        #expect(selection.selectedText == "Intro text\nMore")
+
+        // From what stands above both.
+        selection.select("Title")
+        selection.extend(to: "words")
+        #expect(selection.selectedText == "Title\nIntro text\nMore words")
+    }
+
+    @Test("a drag beside the text means the line at that height, not a longer one next to it")
+    func dragBesideTheText() {
+        let everything = "Meet today\nTable reserved\nBring tickets"
+        // A menu just above the text, and one further to the right.
+        for menu: CGFloat in [250, 300] {
+            var selection = ScreenTextSelectionState(blocks: [
+                word("Help", x: menu, y: 113, width: 26, height: 12),
+                word("Meet", x: 90, y: 131, width: 32, height: 15),
+                word("today", x: 130, y: 131, width: 64, height: 15),
+                word("Table", x: 90, y: 149, width: 40, height: 15),
+                word("reserved", x: 138, y: 149, width: 120, height: 15),
+                word("Bring", x: 90, y: 167, width: 40, height: 15),
+                word("tickets", x: 138, y: 167, width: 88, height: 15)
+            ])
+
+            selection.selectRange(from: CGPoint(x: 346, y: 175), to: CGPoint(x: 95, y: 138))
+            #expect(selection.selectedText == everything)
+
+            selection.selectRange(from: CGPoint(x: 95, y: 138), to: CGPoint(x: 700, y: 175))
+            #expect(selection.selectedText == everything)
+        }
+    }
+
     @Test("drag uses the words containing its endpoints in either direction")
     func dragSelectsPartialFirstAndLastLinesInEitherDirection() {
         let blocks = [
@@ -257,5 +305,15 @@ struct ScreenTextSelectionTests {
         selection.selectRange(from: CGPoint(x: 55, y: 9), to: CGPoint(x: 15, y: 39))
 
         #expect(selection.selectedText == "two\nthree")
+    }
+
+    private func word(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat = 18) -> ScreenTextBlock {
+        ScreenTextBlock(
+            id: text,
+            text: text,
+            bounds: CGRect(x: x, y: y, width: width, height: height),
+            displayID: 1,
+            source: .ocr
+        )
     }
 }
