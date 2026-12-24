@@ -82,7 +82,7 @@ struct AddDeviceView: View {
                 .font(.headline)
             HStack(spacing: 10) {
                 TextField("6 digits", text: $enteredCode)
-                    .font(.title2.monospacedDigit())
+                    .font(.title3.monospacedDigit())
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 140)
                     .focused($isCodeFocused)
@@ -96,10 +96,10 @@ struct AddDeviceView: View {
                     if let selected { model.joinWithCode(enteredCode, peer: selected) }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
                 .disabled(selected == nil || enteredCode.count != Self.codeLength || model.joinInProgress)
             }
+            .controlSize(.large)
         }
     }
 

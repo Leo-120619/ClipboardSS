@@ -162,9 +162,14 @@ struct ClipCard: View {
         return formatter
     }()
 
-    private var metadata: String {
-        let relative = Self.relativeFormatter.localizedString(for: clip.createdAt, relativeTo: Date())
-        return "\(clip.type.rawValue.capitalized) • \(relative)"
+    private var metadata: String { Self.metadata(for: clip, now: Date()) }
+
+    /// "Text • 5 min. ago". A clip can seem to come from the future: the clock of the device it was
+    /// copied on may be ahead.
+    static func metadata(for clip: ClipItem, now: Date) -> String {
+        let isNew = now.timeIntervalSince(clip.createdAt) < 60
+        let age = isNew ? "just now" : relativeFormatter.localizedString(for: clip.createdAt, relativeTo: now)
+        return "\(clip.type.rawValue.capitalized) • \(age)"
     }
 }
 
