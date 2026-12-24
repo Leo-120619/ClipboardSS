@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
@@ -77,54 +76,6 @@ public sealed class DevicesWindowRenderTests
         var encoder = new PngBitmapEncoder { Frames = { BitmapFrame.Create(picture) } };
         using var file = File.Create(path);
         encoder.Save(file);
-    }
-
-    /// <summary>The thread all windows live on, with the app's styles. WPF allows only one of these per process.</summary>
-    private static class UiThread
-    {
-        private static readonly Lazy<Dispatcher> Shared = new(Start);
-        private static readonly StringWriter BindingErrors = new();
-
-        public static Task RunAsync(Func<Task> action) => Shared.Value.InvokeAsync(action).Task.Unwrap();
-
-        /// <summary>What did not find its value since the last call: WPF only writes that to a log.</summary>
-        public static string TakeBindingErrors()
-        {
-            var errors = BindingErrors.ToString();
-            BindingErrors.GetStringBuilder().Clear();
-            return errors;
-        }
-
-        private static Dispatcher Start()
-        {
-            var ready = new TaskCompletionSource<Dispatcher>();
-            var thread = new Thread(() =>
-            {
-                try
-                {
-                    var dispatcher = Dispatcher.CurrentDispatcher;
-                    // Creating the app also asks for it to be started: with its server, tray icon and hot keys.
-                    static void DontStart(object sender, DispatcherHookEventArgs args) => args.Operation.Abort();
-                    dispatcher.Hooks.OperationPosted += DontStart;
-                    var app = new App();
-                    dispatcher.Hooks.OperationPosted -= DontStart;
-                    app.InitializeComponent();
-                    PresentationTraceSources.Refresh();
-                    PresentationTraceSources.DataBindingSource.Switch.Level = SourceLevels.Error;
-                    PresentationTraceSources.DataBindingSource.Listeners.Add(new TextWriterTraceListener(BindingErrors));
-                    ready.SetResult(dispatcher);
-                }
-                catch (Exception exception)
-                {
-                    ready.SetException(exception);
-                    return;
-                }
-                Dispatcher.Run();
-            }) { IsBackground = true };
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.Start();
-            return ready.Task.GetAwaiter().GetResult();
-        }
     }
 
     /// <summary>The app with sample devices, on a network that exists only here.</summary>

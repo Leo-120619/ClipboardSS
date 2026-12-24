@@ -19,7 +19,8 @@ internal sealed class ScreenTextOverlayWindow : Window
     private readonly Action _selectionChanged;
     private readonly Action _copy;
     private readonly Action _dismiss;
-    private readonly Canvas _canvas = new();
+    /// <summary>With a background, or else only the words would take the mouse and a drag could not start beside one.</summary>
+    private readonly Canvas _canvas = new() { Background = Brushes.Transparent };
     private Point? _dragStart;
     private bool _dragged;
     private bool _dragExtending;
@@ -244,7 +245,11 @@ internal sealed class ScreenTextOverlayWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 14, 0),
         });
-        var joinMode = new ComboBox { Width = 92, Height = 28, SelectedIndex = _selection.JoinMode == ScreenTextJoinMode.Lines ? 0 : 1 };
+        var joinMode = new ComboBox
+        {
+            Width = 92, Height = 28, Padding = new Thickness(10, 3, 10, 4),
+            SelectedIndex = _selection.JoinMode == ScreenTextJoinMode.Lines ? 0 : 1,
+        };
         joinMode.Items.Add("Lines");
         joinMode.Items.Add("Spaces");
         joinMode.SelectionChanged += (_, _) =>

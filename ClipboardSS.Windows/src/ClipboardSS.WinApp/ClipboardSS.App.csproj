@@ -22,4 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="../ClipboardSS.Core/ClipboardSS.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="ClipboardSS.App.Tests" />
+  </ItemGroup>
 </Project>
