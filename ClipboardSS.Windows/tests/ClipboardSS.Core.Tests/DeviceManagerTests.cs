@@ -376,14 +376,17 @@ public sealed class DeviceManagerTests : IDisposable
         Assert.Empty(PcOnPhone.Transfers);
     }
 
-    [Fact]
-    public async Task SendingAFileCanBeStopped()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendingAFileCanBeStopped(bool losesConnection)
     {
         await PairAsync();
         _lan.OnRequest = (path, cancellation) =>
         {
             if (path != "/v1/file/chunk") return Task.CompletedTask;
             _ = _pc.Manager.CancelTransferAsync(Assert.Single(PhoneOnPc.Transfers).Id);
+            if (losesConnection) throw new IOException("Connection lost");
             return Task.Delay(Timeout.Infinite, cancellation);
         };
 

@@ -19,6 +19,7 @@ public static class FileTransferFailure
         (401, _) => $"{deviceName} refused it: sync is paused there, or it is no longer paired with this device.",
         (400, "tooLarge") => $"There is not enough free space on {deviceName}.",
         (429, _) => $"{deviceName} is already receiving several files. Try again when they finish.",
+        (503, "locked") => $"Paired devices are locked on {deviceName}. Unlock them there, then send the file again.",
         (404, _) => $"{deviceName} stopped receiving the file. Send it again.",
         (400, "badSize") or (422, "hashMismatch") => "The file changed while it was being sent. Send it again.",
         (422, _) or (400, "writeFailed") => $"{deviceName} could not save the file.",

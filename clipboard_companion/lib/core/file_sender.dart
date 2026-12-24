@@ -41,6 +41,8 @@ String fileRefusalMessage(
   (400, 'tooLarge') => 'There is not enough free space on $deviceName.',
   (429, _) =>
     '$deviceName is already receiving several files. Try again when they finish.',
+  (503, 'locked') =>
+    'Paired devices are locked on $deviceName. Unlock them there, then send the file again.',
   (404, _) => '$deviceName stopped receiving the file. Send it again.',
   (400, 'badSize') || (422, 'hashMismatch') =>
     'The file changed while it was being sent. Send it again.',
@@ -164,8 +166,6 @@ class FileSender {
     );
 
     try {
-      if (isCancelled?.call() == true) throw FileSendCancelledException();
-
       if (chunkCount > 0) {
         final raf = await file.open(mode: FileMode.read);
         try {
@@ -193,6 +193,10 @@ class FileSender {
           await raf.close();
         }
       }
+
+      // Most files are a single chunk, so a cancel often comes while the last one
+      // is on its way.
+      if (isCancelled?.call() == true) throw FileSendCancelledException();
 
       final finish = FileFinishPayload(transferId);
       final finishEnvelope = await _seal(

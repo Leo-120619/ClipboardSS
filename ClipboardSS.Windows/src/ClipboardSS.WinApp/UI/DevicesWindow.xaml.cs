@@ -171,7 +171,6 @@ public partial class DevicesWindow : Wpf.Ui.Controls.FluentWindow
         var device = RowOf<DeviceRow>(sender);
         var menu = new ContextMenu { PlacementTarget = (UIElement)sender, Placement = PlacementMode.Bottom };
         if (device.Address is { } address) menu.Items.Add(new MenuItem { Header = address, IsEnabled = false });
-        if (device.CanPause) Add("Check connection", () => _model.Devices.CheckDeviceAsync(device.Id));
         Add("Unpair\u2026", () => ConfirmUnpairAsync(device.Id, device.Name));
         menu.IsOpen = true;
 

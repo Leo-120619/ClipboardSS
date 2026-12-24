@@ -689,7 +689,7 @@ class _DeviceCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                _menu(status),
+                _menu(),
               ],
             ),
             Padding(
@@ -794,7 +794,7 @@ class _DeviceCard extends StatelessWidget {
     );
   }
 
-  Widget _menu(DeviceStatus status) {
+  Widget _menu() {
     return PopupMenuButton<VoidCallback>(
       tooltip: 'More for ${device.name}',
       icon: const Icon(Icons.more_vert_rounded, color: AppColors.muted),
@@ -802,11 +802,6 @@ class _DeviceCard extends StatelessWidget {
       itemBuilder: (context) => [
         if (device.host case final host?)
           PopupMenuItem(enabled: false, child: Text('Address: $host')),
-        if (device.connected && !state.isSyncPaused)
-          PopupMenuItem(
-            value: () => state.checkDevice(device.id),
-            child: const Text('Check connection'),
-          ),
         PopupMenuItem(
           value: onUnpair,
           child: const Text(

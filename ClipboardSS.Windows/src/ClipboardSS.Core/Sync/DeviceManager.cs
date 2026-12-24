@@ -69,7 +69,7 @@ public sealed class DeviceManager : IDisposable
     private readonly HashSet<Guid> _clockSkewed = [];
     /// <summary>Devices that last answered that they have no pairing with this one.</summary>
     private readonly HashSet<Guid> _notPaired = [];
-    /// <summary>Devices the user is waiting on after "Check connection" or "Resume".</summary>
+    /// <summary>Devices the user is waiting on after "Check again" or "Resume".</summary>
     private readonly HashSet<Guid> _checking = [];
     /// <summary>Devices being pinged back because they contacted us while we could not reach them.</summary>
     private readonly HashSet<Guid> _probing = [];
@@ -586,7 +586,8 @@ public sealed class DeviceManager : IDisposable
             FinishTransfer(id, ActivityStatus.Cancelled, exception.Message);
             return exception.Message;
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        // Once cancelled here, it does not matter what else went wrong.
+        catch (Exception) when (cancellation.IsCancellationRequested)
         {
             FinishTransfer(id, ActivityStatus.Cancelled);
             return "The transfer was cancelled.";

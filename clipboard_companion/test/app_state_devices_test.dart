@@ -247,6 +247,37 @@ void main() {
     expect(await send(), 'PC is paused. Resume it to send.');
   });
 
+  test('a cancel is honoured while the last part is on its way', () async {
+    await pair();
+    final file = File('${makeTempDir('send').path}/a.txt')
+      ..writeAsStringSync('hi');
+    final answer = pc.clipServer.buildHandler();
+    var losesConnection = false;
+    lan.from(
+      pcHost,
+      () => lan.attach(pcHost, (request) async {
+        if (request.url.path == 'v1/file/chunk') {
+          await phone.cancelTransfer(phone.activity.active.single.id);
+          if (losesConnection) throw const SocketException('Connection reset');
+        }
+        return answer(request);
+      }),
+    );
+
+    for (losesConnection in [false, true]) {
+      expect(
+        await lan.from(phoneHost, () => phone.sendFileTo(file, pc.identity.id)),
+        'The transfer was cancelled.',
+      );
+      expect(phone.activity.entries.first.status, ActivityStatus.cancelled);
+    }
+    await pumpEventQueue();
+    expect(pc.activity.entries.map((e) => e.status), [
+      ActivityStatus.cancelled,
+      ActivityStatus.cancelled,
+    ]);
+  });
+
   test('either side can stop a file that is on its way', () async {
     await pair();
     final phoneId = phone.identity.id;

@@ -352,6 +352,7 @@ public sealed class SyncCoreTests
     [InlineData(400, "writeFailed", "Mac could not save the file.")]
     [InlineData(404, "unknown", "Mac stopped receiving the file. Send it again.")]
     [InlineData(429, null, "Mac is already receiving several files. Try again when they finish.")]
+    [InlineData(503, "locked", "Paired devices are locked on Mac. Unlock them there, then send the file again.")]
     [InlineData(500, null, "Mac could not accept the file (error 500).")]
     public void ARefusedFileIsExplained(int statusCode, string? status, string expected) =>
         Assert.Equal(expected, FileTransferFailure.Refusal(statusCode, status, "Mac"));

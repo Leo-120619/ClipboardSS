@@ -411,7 +411,7 @@ class AppState extends ChangeNotifier {
   /// What was sent and received lately, saved across restarts.
   final DeviceActivityLog activity = DeviceActivityLog();
 
-  /// Devices the user is waiting on after "Check connection" or "Resume".
+  /// Devices the user is waiting on after "Check again" or "Resume".
   final Set<String> _checkingIds = {};
 
   /// Each device's status as last published, to notice when one changes.
@@ -1424,11 +1424,15 @@ class AppState extends ChangeNotifier {
             : unconfirmedSendMessage,
       );
       return null;
-    } on FileSendCancelledException catch (e) {
-      final by = e.byReceiver ? 'Cancelled on ${device.name}.' : null;
-      _finishTransfer(id, ActivityStatus.cancelled, detail: by);
-      return by ?? 'The transfer was cancelled.';
     } catch (e) {
+      // Once cancelled here, it does not matter what else went wrong.
+      if (e is FileSendCancelledException || token.cancelled) {
+        final by = e is FileSendCancelledException && e.byReceiver
+            ? 'Cancelled on ${device.name}.'
+            : null;
+        _finishTransfer(id, ActivityStatus.cancelled, detail: by);
+        return by ?? 'The transfer was cancelled.';
+      }
       final reason = fileSendFailureMessage(e, device.name);
       _finishTransfer(id, ActivityStatus.failed, detail: reason);
       return reason;

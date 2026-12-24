@@ -471,6 +471,11 @@ void main() {
         null,
         'Mac is already receiving several files. Try again when they finish.',
       ),
+      (
+        503,
+        'locked',
+        'Paired devices are locked on Mac. Unlock them there, then send the file again.',
+      ),
       (500, null, 'Mac could not accept the file (error 500).'),
     ];
     for (final (statusCode, status, expected) in cases) {
