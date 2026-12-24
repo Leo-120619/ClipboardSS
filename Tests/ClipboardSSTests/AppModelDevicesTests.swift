@@ -321,7 +321,8 @@ struct AppModelDevicesTests {
     @Test("a file is listed at once and followed from start to finish on both sides")
     func fileIsFollowed() async throws {
         try await pair()
-        let file = try lan.file("report.pdf", bytes: 5 * 1_024 * 1_024)
+        let size: Int64 = 5 * 1_024 * 1_024
+        let file = try lan.file("report.pdf", bytes: Int(size))
         var saved: [URL] = []
         phone.model.onReceivedFileCompleted = { saved.append($0) }
         lan.onRequest = { request in
@@ -336,10 +337,10 @@ struct AppModelDevicesTests {
         #expect(mac.device?.transfers.map(\.title) == ["report.pdf"])
         try await eventually { mac.activity.first?.status == .done && phone.activity.first?.status == .done }
 
-        #expect(mac.activity.first?.byteCount == 5 * 1_024 * 1_024)
+        #expect(mac.activity.first?.byteCount == size)
         let received = try #require(phone.activity.first)
         #expect(received.title == "report.pdf" && received.deviceName == "Mac" && !received.isSent)
-        #expect(received.byteCount == 5 * 1_024 * 1_024)
+        #expect(received.byteCount == size)
         let copy = try #require(received.savedURL)
         #expect(saved == [copy])
         #expect(try Data(contentsOf: copy) == Data(contentsOf: file))

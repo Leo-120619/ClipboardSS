@@ -17,6 +17,7 @@ struct FileReceiverTests {
         let clock: MutableClock
         let store: PairedDeviceStore
         let transfersDir: URL
+        let events: ReceiveEvents
     }
 
     private func makeFixture(
@@ -33,6 +34,7 @@ struct FileReceiverTests {
         let destinationDir = try temporaryDirectory()
         let localId = UUID()
         let transfersDir = try temporaryDirectory().appendingPathComponent("Transfers")
+        let events = ReceiveEvents()
         let receiver = FileReceiver(
             pairedStore: store,
             localDeviceId: localId,
@@ -41,9 +43,10 @@ struct FileReceiverTests {
             now: clock.now,
             idleTimeout: 60,
             freeSpaceProvider: { freeSpace },
-            chunkWriter: chunkWriter
+            chunkWriter: chunkWriter,
+            onEvent: { events.record($0) }
         )
-        return Fixture(receiver: receiver, peerId: peerId, localId: localId, key: key, destinationDir: destinationDir, clock: clock, store: store, transfersDir: transfersDir)
+        return Fixture(receiver: receiver, peerId: peerId, localId: localId, key: key, destinationDir: destinationDir, clock: clock, store: store, transfersDir: transfersDir, events: events)
     }
 
     /// Builds an offer for `data` split at `chunkSize`, returning the offer + sealed chunks.
@@ -356,6 +359,7 @@ struct FileReceiverTests {
         let response = await fixture.receiver.handleFinish(envelope: try finishEnvelope(fixture, id))
         #expect(response.statusCode == 422)
         #expect(status(response) == "error")
+        #expect(fixture.events.all.last == .failed(transferId: id, reason: .notSaved))
         #expect(await fixture.receiver.handleFinish(envelope: try finishEnvelope(fixture, id)).statusCode == 404)
     }
 
@@ -424,6 +428,7 @@ struct FileReceiverTests {
         let response = await fixture.receiver.handleFinish(envelope: finish)
         #expect(response.statusCode == 422)
         #expect(status(response) == "hashMismatch")
+        #expect(fixture.events.all.last == .failed(transferId: id, reason: .damaged))
         #expect(FileManager.default.fileExists(atPath: fixture.destinationDir.appendingPathComponent("file.bin").path) == false)
     }
 
@@ -436,7 +441,115 @@ struct FileReceiverTests {
         _ = await fixture.receiver.handleChunk(transferId: id, chunkIndex: 0, body: chunks[0])
         let cancel = try sealedEnvelope(FileCancelPayload(transferId: id), purpose: .fileCancel, sourceDeviceId: fixture.peerId, recipientDeviceId: fixture.localId, key: fixture.key)
         #expect(await fixture.receiver.handleCancel(envelope: cancel).statusCode == 200)
+        #expect(fixture.events.all.last == .cancelled(transferId: id))
         #expect(await fixture.receiver.handleChunk(transferId: id, chunkIndex: 1, body: chunks[1]).statusCode == 410)
+    }
+
+    @Test("each step of a transfer is reported, with the name the file gets")
+    func eventsOfATransfer() async throws {
+        let fixture = try await makeFixture()
+        let data = Data((0..<10).map { UInt8($0) })
+        let (offer, chunks, id) = try makeTransfer(fixture, data: data, chunkSize: 4, fileName: "../notes.txt")
+        #expect(await fixture.receiver.handleOffer(envelope: offer).statusCode == 200)
+        for (index, chunk) in chunks.enumerated() {
+            #expect(await fixture.receiver.handleChunk(transferId: id, chunkIndex: index, body: chunk).statusCode == 200)
+        }
+        // Sent twice, reported once.
+        #expect(await fixture.receiver.handleChunk(transferId: id, chunkIndex: 0, body: chunks[0]).statusCode == 200)
+        #expect(await fixture.receiver.handleFinish(envelope: try finishEnvelope(fixture, id)).statusCode == 200)
+
+        let name = SafeName.file("../notes.txt")
+        #expect(fixture.events.all == [
+            .started(transferId: id, fileName: name, fileSize: 10, sourceDeviceId: fixture.peerId),
+            .progress(transferId: id, received: 1, total: 3),
+            .progress(transferId: id, received: 2, total: 3),
+            .progress(transferId: id, received: 3, total: 3),
+            .completed(transferId: id, url: fixture.destinationDir.appendingPathComponent(name)),
+        ])
+    }
+
+    @Test("a transfer stopped on this side leaves nothing behind, and its sender is told")
+    func stopReceivingOne() async throws {
+        let fixture = try await makeFixture()
+        let (offer, chunks, id) = try makeTransfer(fixture, data: Data([1, 2, 3, 4, 5]), chunkSize: 4)
+        #expect(await fixture.receiver.handleOffer(envelope: offer).statusCode == 200)
+        #expect(await fixture.receiver.handleChunk(transferId: id, chunkIndex: 0, body: chunks[0]).statusCode == 200)
+
+        await fixture.receiver.stopReceiving(transferId: "unknown")
+        await fixture.receiver.stopReceiving(transferId: id)
+        await fixture.receiver.stopReceiving(transferId: id)
+
+        #expect(fixture.events.all.filter { $0 == .cancelled(transferId: id) }.count == 1)
+        #expect(fixture.events.all.last == .cancelled(transferId: id))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.transfersDir.path).isEmpty)
+        let chunk = await fixture.receiver.handleChunk(transferId: id, chunkIndex: 1, body: chunks[1])
+        #expect(chunk.statusCode == 410)
+        #expect(status(chunk) == "cancelled")
+        #expect(await fixture.receiver.handleFinish(envelope: try finishEnvelope(fixture, id)).statusCode == 410)
+    }
+
+    @Test("stopping one device leaves the transfers of the others alone")
+    func stopReceivingFromDevice() async throws {
+        let fixture = try await makeFixture()
+        let (otherId, otherKey) = try await pairSecondPeer(fixture)
+        let (first, _, firstId) = try makeTransfer(fixture, data: Data([1]), chunkSize: 4)
+        let (second, _, secondId) = try makeTransfer(fixture, data: Data([2]), chunkSize: 4)
+        for offer in [first, second, try offerEnvelope(fixture, size: 1, from: otherId, key: otherKey)] {
+            #expect(await fixture.receiver.handleOffer(envelope: offer).statusCode == 200)
+        }
+
+        await fixture.receiver.stopReceiving(from: fixture.peerId)
+
+        let stopped: [FileTransferReceiveEvent] = [.cancelled(transferId: firstId), .cancelled(transferId: secondId)]
+        #expect(fixture.events.all.filter(stopped.contains).count == 2)
+        #expect(fixture.events.all.count == 5)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.transfersDir.path).count == 1)
+    }
+
+    @Test("only a fresh envelope that could be opened says which device sent it")
+    func authenticatedDevice() async throws {
+        let fixture = try await makeFixture()
+        let (offer, chunks, id) = try makeTransfer(fixture, data: Data([1, 2, 3, 4, 5]), chunkSize: 4)
+        #expect(await fixture.receiver.handleOffer(envelope: offer).authenticatedDeviceId == fixture.peerId)
+        #expect(await fixture.receiver.handleOffer(envelope: offer).authenticatedDeviceId == nil, "a replay")
+        // Anyone who saw the transfer's id can send a chunk.
+        #expect(await fixture.receiver.handleChunk(transferId: id, chunkIndex: 0, body: chunks[0]).authenticatedDeviceId == nil)
+        // Refused, but it did come from the device.
+        let early = await fixture.receiver.handleFinish(envelope: try finishEnvelope(fixture, id))
+        #expect(early.statusCode == 409)
+        #expect(early.authenticatedDeviceId == fixture.peerId)
+
+        let otherKey = SymmetricKey(size: .bits256)
+        let forged = try sealedEnvelope(FileCancelPayload(transferId: id), purpose: .fileCancel, sourceDeviceId: fixture.peerId, recipientDeviceId: fixture.localId, key: otherKey)
+        let refused = await fixture.receiver.handleCancel(envelope: forged)
+        #expect(refused.statusCode == 401)
+        #expect(refused.authenticatedDeviceId == nil)
+        #expect(await fixture.receiver.handleChunk(transferId: id, chunkIndex: 1, body: chunks[1]).statusCode == 200, "still under way")
+    }
+
+    @Test("while the keys are locked nobody is told that they are not paired")
+    func lockedKeys() async throws {
+        let fixture = try await makeFixture()
+        let locked = FileReceiver(
+            pairedStore: try PairedDeviceStore(
+                storageURL: temporaryDirectory().appendingPathComponent("devices.json"),
+                keyStorage: LockedPairKeyStorage()
+            ),
+            localDeviceId: fixture.localId,
+            transfersDirectory: fixture.transfersDir,
+            destinationProvider: { fixture.destinationDir }
+        )
+        let (offer, _, id) = try makeTransfer(fixture, data: Data([1]), chunkSize: 4)
+        let cancel = try sealedEnvelope(FileCancelPayload(transferId: id), purpose: .fileCancel, sourceDeviceId: fixture.peerId, recipientDeviceId: fixture.localId, key: fixture.key)
+        for response in [
+            await locked.handleOffer(envelope: offer),
+            await locked.handleFinish(envelope: try finishEnvelope(fixture, id)),
+            await locked.handleCancel(envelope: cancel),
+        ] {
+            #expect(response == .locked)
+            #expect(response.statusCode == 503)
+            #expect(status(response) == "locked")
+        }
     }
 
     @Test("idle sessions are garbage-collected")
@@ -448,6 +561,7 @@ struct FileReceiverTests {
         _ = await fixture.receiver.handleChunk(transferId: id, chunkIndex: 0, body: chunks[0])
         fixture.clock.advance(by: 61)
         await fixture.receiver.garbageCollect()
+        #expect(fixture.events.all.last == .failed(transferId: id, reason: .abandoned))
         #expect(await fixture.receiver.handleChunk(transferId: id, chunkIndex: 1, body: chunks[1]).statusCode == 404)
     }
 

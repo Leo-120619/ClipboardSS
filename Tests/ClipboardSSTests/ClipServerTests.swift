@@ -77,6 +77,34 @@ struct ClipServerTests {
         #expect(response.statusCode == 431)
     }
 
+    @Test("connections beyond the limit are closed unread, and there is room again once others end")
+    @MainActor
+    func limitsConnections() async throws {
+        let harness = try ClipServerHarness(requestDeadline: 60)
+        defer { harness.server.stop() }
+        let port = try await harness.start()
+        let idle = (0..<ClipServer.maxConnections).map { _ in NWConnection(host: "127.0.0.1", port: port, using: .tcp) }
+        idle.forEach { $0.start(queue: .global()) }
+        try await eventually { idle.allSatisfy { $0.state == .ready } }
+
+        let refused = await ClipServerHarness.exchange(port: port, payload: nil, timeout: 20)
+        #expect(refused.closedByServer)
+        #expect(refused.received.isEmpty)
+
+        idle.forEach { $0.cancel() }
+        let request = HTTPRequest(method: "GET", path: "/v1/id", headers: [:], body: Data())
+        var statusCode: Int?
+        for _ in 0..<100 where statusCode == nil {
+            let outcome = await ClipServerHarness.exchange(
+                port: port,
+                payload: HTTPCodec.encodeRequest(request, host: "127.0.0.1"),
+                timeout: 5
+            )
+            statusCode = (try? HTTPCodec.parseResponse(outcome.received))?.statusCode
+        }
+        #expect(statusCode == 200)
+    }
+
     @Test("a pair confirm held for the user outlives the request deadline")
     @MainActor
     func heldPairConfirmOutlivesRequestDeadline() async throws {
@@ -144,12 +172,13 @@ struct ClipServerTests {
     }
 }
 
-@Suite("ClipServer replay protection")
+@Suite("ClipServer requests")
 @MainActor
-struct ClipServerReplayTests {
+struct ClipServerRequestTests {
     private struct Setup {
         let server: ClipServer
         let pasteboard: CountingPasteboard
+        let keys: TestPairKeyStorage
         let localId: UUID
         let peerId: UUID
         let key: SymmetricKey
@@ -159,9 +188,10 @@ struct ClipServerReplayTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let store = try ClipStore(storageDirectory: directory)
         let identity = DeviceIdentity(id: UUID(), name: "Test Mac")
+        let keys = TestPairKeyStorage()
         let pairedStore = try PairedDeviceStore(
             storageURL: directory.appendingPathComponent("paired-devices.json"),
-            keyStorage: MemoryPairKeyStorage()
+            keyStorage: keys
         )
         let peerId = UUID()
         let key = SymmetricKey(size: .bits256)
@@ -175,7 +205,7 @@ struct ClipServerReplayTests {
             port: .any,
             advertisesService: false
         )
-        return Setup(server: server, pasteboard: pasteboard, localId: identity.id, peerId: peerId, key: key)
+        return Setup(server: server, pasteboard: pasteboard, keys: keys, localId: identity.id, peerId: peerId, key: key)
     }
 
     private func clipBody(_ setup: Setup, text: String, sentAt: Date = Date()) throws -> Data {
@@ -221,13 +251,71 @@ struct ClipServerReplayTests {
         #expect(skewed.statusCode == 200)
         #expect(setup.pasteboard.writeCount == 1)
     }
+
+    @Test("a request that proves which device sent it is reported with its address, a clip also with its kind")
+    func reportsContacts() async throws {
+        let setup = try await makeSetup()
+        let (server, peerId) = (setup.server, setup.peerId)
+        let reports = Reports()
+        server.onAuthenticatedContact = { reports.add($0 == peerId ? "contact from \($1)" : "unknown device") }
+        server.onClipReceived = { reports.add($0 == peerId ? "clip: \($1.rawValue)" : "unknown device") }
+        func post(_ body: Data) async -> Int {
+            let request = HTTPRequest(method: "POST", path: "/v1/clip", headers: [:], body: body)
+            return await server.respond(to: request, from: "10.0.0.2").statusCode
+        }
+
+        let ping = await LivenessPing.ping(
+            host: "10.0.0.1", deviceId: setup.localId, localDeviceId: peerId, pairKey: setup.key
+        ) { data in
+            HTTPCodec.encodeResponse(await server.respond(to: try HTTPCodec.parseRequest(data), from: "10.0.0.2"))
+        }
+        #expect(ping == .alive)
+        #expect(reports.all == ["contact from 10.0.0.2"])
+
+        let clip = try clipBody(setup, text: "hello")
+        #expect(await post(clip) == 200)
+        #expect(reports.all == ["contact from 10.0.0.2", "contact from 10.0.0.2", "clip: text"])
+
+        // Neither a captured request nor a made-up one proves anything.
+        #expect(await post(clip) == 409)
+        #expect(await post(Data(#"{"v":2}"#.utf8)) == 400)
+        #expect(reports.all.count == 3)
+    }
+
+    @Test("a request with the wrong method is not found", arguments: [
+        "/v1/clip", "/v1/ping", "/v1/pair/start", "/v1/file/offer", "/v1/file/chunk", "/v1/id",
+    ])
+    func wrongMethod(path: String) async throws {
+        let setup = try await makeSetup()
+        let body = try clipBody(setup, text: "hello")
+        for method in path == "/v1/id" ? ["POST", "PUT"] : ["GET", "PUT"] {
+            let request = HTTPRequest(method: method, path: path, headers: [:], body: body)
+            #expect(await setup.server.respond(to: request, from: "10.0.0.2").statusCode == 404)
+        }
+        #expect(setup.pasteboard.writeCount == 0)
+    }
+
+    @Test("while the keys are locked a clip is refused, but not as if its sender were not paired")
+    func lockedKeys() async throws {
+        let setup = try await makeSetup()
+        let body = try clipBody(setup, text: "hello")
+        setup.keys.setLocked(true)
+        let refused = await setup.server.handleClipRequest(body: body)
+        #expect(refused.statusCode == 503)
+        #expect(status(refused) == "locked")
+        #expect(setup.pasteboard.writeCount == 0)
+
+        setup.keys.setLocked(false)
+        #expect(await setup.server.handleClipRequest(body: body).statusCode == 200)
+    }
 }
 
-private final class MemoryPairKeyStorage: PairKeyStorage, @unchecked Sendable {
-    private var keys: [UUID: SymmetricKey] = [:]
-    func storeKey(_ key: SymmetricKey, for deviceId: UUID) throws { keys[deviceId] = key }
-    func getKey(for deviceId: UUID) throws -> SymmetricKey? { keys[deviceId] }
-    func deleteKey(for deviceId: UUID) throws { keys[deviceId] = nil }
+/// Collects what a server reports, from any thread.
+private final class Reports: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    var all: [String] { lock.withLock { lines } }
+    func add(_ line: String) { lock.withLock { lines.append(line) } }
 }
 
 private final class CountingPasteboard: PasteboardClient {

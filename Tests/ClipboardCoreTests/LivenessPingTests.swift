@@ -197,6 +197,21 @@ struct LivenessPingTests {
         #expect(try await respond(ping) == 200)
         #expect(try await respond(ping) == 409)
     }
+
+    @Test("a device whose keys are locked is not taken for one that was unpaired")
+    func lockedKeys() async throws {
+        let locked = try PairedDeviceStore(
+            storageURL: temporaryDirectory().appendingPathComponent("devices.json"),
+            keyStorage: LockedPairKeyStorage()
+        )
+        let ping = try ClipEnvelope.seal(payload: PingPayload(), purpose: .ping, sourceDeviceId: local, recipientDeviceId: device, pairKey: key)
+        let response = await LivenessPing.respond(
+            body: try JSONEncoder().encode(ping), localDeviceId: device, pairedStore: locked, replayGuard: ReplayGuard()
+        )
+        #expect(response == .locked)
+        #expect(LivenessPing.evaluatePong(statusCode: response.statusCode, body: response.body, pingNonce: ping.nonce,
+                                          deviceId: device, localDeviceId: local, pairKey: key) == .unverified)
+    }
 }
 
 private actor Captured {

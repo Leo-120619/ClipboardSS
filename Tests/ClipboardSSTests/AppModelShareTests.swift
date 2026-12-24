@@ -55,7 +55,7 @@ struct AppModelShareTests {
         fixture.model.enqueueShares(ShareInbox.pendingDrops(in: fixture.outbox))
         #expect(fixture.model.transfers.count == 1)
 
-        for _ in 0..<200 where fixture.model.transfers.contains { $0.isActive } {
+        for _ in 0..<200 where fixture.model.transfers.contains(where: \.isActive) {
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(!fixture.model.transfers.contains { $0.isActive })

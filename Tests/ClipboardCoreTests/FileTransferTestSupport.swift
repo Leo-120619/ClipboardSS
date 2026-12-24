@@ -18,6 +18,23 @@ final class FileInMemoryPairKeyStorage: PairKeyStorage, @unchecked Sendable {
     func deleteKey(for deviceId: UUID) throws { keys[deviceId] = nil }
 }
 
+/// The keychain after the user dismissed the question to unlock it.
+struct LockedPairKeyStorage: PairKeyStorage {
+    struct Locked: Error {}
+    var needsUnlock: Bool { true }
+    func storeKey(_ key: SymmetricKey, for deviceId: UUID) throws { throw Locked() }
+    func getKey(for deviceId: UUID) throws -> SymmetricKey? { throw Locked() }
+    func deleteKey(for deviceId: UUID) throws { throw Locked() }
+}
+
+/// Collects what a receiver reports, from any thread.
+final class ReceiveEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [FileTransferReceiveEvent] = []
+    var all: [FileTransferReceiveEvent] { lock.withLock { recorded } }
+    func record(_ event: FileTransferReceiveEvent) { lock.withLock { recorded.append(event) } }
+}
+
 /// Builds a `PairedDeviceStore` holding a single paired peer with the given key.
 func makePairedStore(peerId: UUID, key: SymmetricKey) async throws -> PairedDeviceStore {
     let url = try temporaryDirectory().appendingPathComponent("keys.json")
