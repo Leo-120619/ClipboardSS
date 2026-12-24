@@ -11,14 +11,13 @@ Copy-Private 'Only for the password field'
 Start-Sleep 3
 Shot 'Companion1'
 List $app
-Click-Item $app '*evices*'
-Start-Sleep 3
-Shot 'Companion2'
-List $app
-Click-Item $app '*dd a device*'
-Start-Sleep 5
-Shot 'Companion3'
-List $app
+# Flutter does not show its buttons to other programs. The window always opens at 10, 10.
+foreach ($place in @(315, 78), @(220, 453), @(308, 138)) {
+  Click-At $place[0] $place[1]
+  Start-Sleep 5
+  $count++
+  Shot "Companion$($count + 1)"
+}
 "RUNNING $(-not $app.HasExited)"
 if (-not $app.HasExited) { Stop-Process $app }
 Print-Pictures

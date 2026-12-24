@@ -115,8 +115,10 @@ enum DevicesPageState: CaseIterable, Sendable {
             model.showPairingCode()
             return AnyView(DevicesView(model: model, isAddingDevice: true))
         case .codeEnded:
-            try await receivePairing(from: "Pixel 9", in: model, isGenuine: false)
-            return AnyView(DevicesView(model: model, isAddingDevice: true))
+            model.showPairingCode()
+            // While the page shows it.
+            return AnyView(DevicesView(model: model, isAddingDevice: true)
+                .task { try? await receivePairing(from: "Pixel 9", in: model, isGenuine: false) })
         case .compareNumbers:
             try await receivePairing(from: "Pixel 9", in: model)
             return AnyView(DevicesView(model: model, isAddingDevice: true))
