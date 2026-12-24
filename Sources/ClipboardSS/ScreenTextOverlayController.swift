@@ -279,7 +279,7 @@ private struct ScreenTextOverlayView: View {
         if hasSelectionOnDisplay {
             ScreenTextActionBar(
                 selectionCount: selectedDisplayBlocks.count,
-                preview: previewText,
+                text: model.selection.selectedText,
                 joinMode: Binding(
                     get: { model.selection.joinMode },
                     set: { model.setJoinMode($0) }
@@ -305,16 +305,6 @@ private struct ScreenTextOverlayView: View {
             let local = localRect(for: global).insetBy(dx: -1, dy: -1)
             return SelectionRibbon(id: lineKey, frame: local)
         }
-    }
-
-    private var previewText: String {
-        let text = model.selection.selectedText
-        let limit = 80
-        if text.count <= limit {
-            return text
-        }
-        let endIndex = text.index(text.startIndex, offsetBy: limit)
-        return String(text[..<endIndex]) + "…"
     }
 
     private func localRect(for globalRect: CGRect) -> CGRect {
@@ -355,7 +345,7 @@ private struct ScreenTextHitTarget: View {
 
 private struct ScreenTextActionBar: View {
     let selectionCount: Int
-    let preview: String
+    let text: String
     @Binding var joinMode: ScreenTextJoinMode
     let onCopy: () -> Void
     let onCancel: () -> Void
@@ -364,10 +354,10 @@ private struct ScreenTextActionBar: View {
     var body: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(selectionCount) \(selectionCount == 1 ? "word" : "words") · \(preview.count) chars")
+                Text("\(selectionCount) \(selectionCount == 1 ? "word" : "words") · \(text.count) chars")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.8))
-                Text(preview.isEmpty ? " " : preview)
+                Text(text.isEmpty ? " " : text)
                     .font(.system(size: 13, weight: .medium, design: .monospaced))
                     .foregroundStyle(.white)
                     .lineLimit(1)

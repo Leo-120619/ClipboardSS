@@ -26,6 +26,17 @@ struct NWPeerTransportTests {
         #expect(domain == "local.")
     }
 
+    @Test("a device that refuses the connection is reported at once, not after the timeout")
+    func refusedConnection() async {
+        // Nothing listens on port 1.
+        let peer = Peer(id: UUID(), name: "Loopback", host: "127.0.0.1", port: 1)
+        let started = Date()
+        await #expect(throws: (any Error).self) {
+            try await NWPeerTransport().send(Data("x".utf8), to: peer, timeout: 60)
+        }
+        #expect(Date().timeIntervalSince(started) < 30)
+    }
+
     @Test("Immediate responses are not misreported as timeouts")
     func immediateResponseIsNotReportedAsTimeout() async throws {
         // A loopback server that replies instantly. The receive handler cancels the

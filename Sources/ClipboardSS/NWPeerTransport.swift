@@ -21,6 +21,13 @@ public final class NWPeerTransport: PeerTransport, @unchecked Sendable {
         return .hostPort(host: NWEndpoint.Host(peer.host), port: port)
     }
     
+    /// Nothing answers at that address. The connection would wait for the network to change; the user
+    /// would only wait longer for the same answer.
+    private static func isRefusal(_ error: NWError) -> Bool {
+        guard case let .posix(code) = error else { return false }
+        return [.ECONNREFUSED, .EHOSTDOWN, .EHOSTUNREACH].contains(code)
+    }
+
     public func send(_ data: Data, to peer: Peer, timeout: TimeInterval) async throws -> Data {
         let ep = Self.endpoint(for: peer)
         logToFile("NWPeerTransport: send initiated to peer \(peer.name), resolved endpoint: \(ep)")
@@ -132,6 +139,10 @@ public final class NWPeerTransport: PeerTransport, @unchecked Sendable {
                     respond(.failure(URLError(.cancelled)))
                 case .waiting(let error):
                     logToFile("NWPeerTransport: connection waiting with error: \(error)")
+                    if Self.isRefusal(error) {
+                        timeoutTask.cancel()
+                        respond(.failure(error))
+                    }
                 default:
                     break
                 }
