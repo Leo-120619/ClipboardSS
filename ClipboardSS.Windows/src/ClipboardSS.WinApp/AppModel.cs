@@ -25,7 +25,7 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
     private readonly SettingsStore _settings;
     private readonly IReceivedFileNotificationService _receivedFileNotifications;
     private readonly MdnsService _mdns;
-    private readonly SubnetSweeper _sweeper;
+    private readonly IDeviceNetwork _network;
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     /// <summary>1 while <see cref="DevicesChanged"/> is on its way to the UI thread.</summary>
     private int _devicesChangePending;
@@ -46,7 +46,7 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         DeviceManager devices,
         FileReceiver fileReceiver,
         MdnsService mdns,
-        SubnetSweeper sweeper,
+        IDeviceNetwork network,
         SettingsStore settings,
         IReceivedFileNotificationService receivedFileNotifications)
     {
@@ -58,7 +58,7 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         _receiver = new ClipReceiver(store, clipboard, new WicImageValidator());
         _fileReceiver = fileReceiver;
         _mdns = mdns;
-        _sweeper = sweeper;
+        _network = network;
         _settings = settings;
         _receivedFileNotifications = receivedFileNotifications;
         _clipboard.Changed += ClipboardChanged;
@@ -222,7 +222,7 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         PairingStateChanged?.Invoke(this, EventArgs.Empty);
         try
         {
-            _sweptPeers = await _sweeper.SweepAsync(cancellationToken);
+            _sweptPeers = await _network.SweepAsync(cancellationToken);
         }
         finally
         {

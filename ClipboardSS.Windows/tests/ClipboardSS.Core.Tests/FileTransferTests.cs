@@ -466,7 +466,9 @@ public sealed class FileTransferTests
         }
 
         // On Windows the Zone.Identifier is an alternate data stream; elsewhere nothing extra is written.
-        Assert.Equal(["_CON.txt", "ab.txt"], Directory.GetFiles(downloads).Select(Path.GetFileName).Order());
+        Assert.Equal(["_CON.txt", "ab.txt"], Directory.GetFiles(downloads).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        if (OperatingSystem.IsWindows())
+            Assert.Contains("ZoneId=3", File.ReadAllText(Path.Combine(downloads, "ab.txt:Zone.Identifier")));
     }
 
     private static FileOfferPayload SmallOffer(string id, byte[] bytes) => new(id, "test.bin", bytes.Length,
