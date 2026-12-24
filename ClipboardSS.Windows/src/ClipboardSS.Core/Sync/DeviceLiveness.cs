@@ -11,6 +11,8 @@ public sealed class LivenessReport
     public HashSet<Guid> UpgradeRequired { get; } = [];
     /// <summary>Devices that answered <c>400 stale</c> (clock out of sync) and no valid pong.</summary>
     public HashSet<Guid> ClockSkew { get; } = [];
+    /// <summary>Devices that answered that they have no pairing with us, and no valid pong.</summary>
+    public HashSet<Guid> NotPaired { get; } = [];
 
     public IReadOnlySet<Guid> OnlineIds => VerifiedHosts.Keys.ToHashSet();
 
@@ -21,6 +23,8 @@ public sealed class LivenessReport
         UpgradeRequired.ExceptWith(VerifiedHosts.Keys);
         ClockSkew.UnionWith(other.ClockSkew);
         ClockSkew.ExceptWith(VerifiedHosts.Keys);
+        NotPaired.UnionWith(other.NotPaired);
+        NotPaired.ExceptWith(VerifiedHosts.Keys);
     }
 }
 
@@ -60,15 +64,18 @@ public static class DeviceLiveness
             switch (await ping(device, host, cancellationToken))
             {
                 case PingOutcome.Alive:
+                    // Whatever another host said in its name does not matter then.
+                    report = new LivenessReport();
                     report.VerifiedHosts[device.Id] = host;
-                    report.UpgradeRequired.Remove(device.Id);
-                    report.ClockSkew.Remove(device.Id);
                     return report;
                 case PingOutcome.UpgradeRequired:
                     report.UpgradeRequired.Add(device.Id);
                     break;
                 case PingOutcome.ClockSkew:
                     report.ClockSkew.Add(device.Id);
+                    break;
+                case PingOutcome.NotPaired:
+                    report.NotPaired.Add(device.Id);
                     break;
             }
         }

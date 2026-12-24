@@ -596,6 +596,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final connected = devices
       .where((device) => state.statusOf(device) == DeviceStatus.connected)
       .toList();
+  final withProblem = devices
+      .where((device) => state.statusOf(device).isWarning)
+      .toList();
   return switch (connected) {
     [final device] => (
       text: 'Connected to ${device.name}',
@@ -604,6 +607,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     [_, ...] => (
       text: '${connected.length} devices connected',
       color: AppColors.success,
+    ),
+    [] when withProblem.length == 1 => (
+      text:
+          '${withProblem.single.name}: ${state.statusOf(withProblem.single).label}',
+      color: AppColors.warning,
     ),
     [] => (
       text: devices.isEmpty ? 'No devices yet' : 'No device connected',

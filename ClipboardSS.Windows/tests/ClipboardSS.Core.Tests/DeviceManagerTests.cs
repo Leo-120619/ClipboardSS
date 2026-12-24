@@ -152,6 +152,34 @@ public sealed class DeviceManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task ADeviceThatWasUnpairedOnTheOtherSideSaysSo()
+    {
+        await PairAsync();
+        await _phone.Manager.UnpairAsync(_pc.Identity.Id);
+        for (var check = 0; check < 2; check++)
+        {
+            Wait(8);
+            await _pc.Manager.CheckAllAsync();
+        }
+        Assert.Equal(DeviceStatus.NeedsPairing, PhoneOnPc.Status);
+        Assert.False(PhoneOnPc.IsReachable);
+        Assert.Equal(
+            "Phone is no longer paired with this device. Unpair it here, then pair them again.",
+            await _pc.Manager.SendFileAsync(NewFile("a.txt"), _phone.Identity.Id));
+
+        // Another device now has the phone's address: it does not know the PC, but it is not the phone.
+        _lan.Move(_phone, "10.0.0.77");
+        _lan.SwitchedOff.Add("10.0.0.77");
+        using var tablet = new App(_lan, "10.0.0.2", "Tablet");
+        await _pc.Manager.CheckAllAsync();
+        Assert.Equal(DeviceStatus.Offline, PhoneOnPc.Status);
+
+        _lan.SwitchedOff.Clear();
+        await PairAsync();
+        Assert.Equal(DeviceStatus.Connected, PhoneOnPc.Status);
+    }
+
+    [Fact]
     public async Task AClipIsListedOnBothSidesWithTheDeviceAndTheTime()
     {
         await PairAsync();

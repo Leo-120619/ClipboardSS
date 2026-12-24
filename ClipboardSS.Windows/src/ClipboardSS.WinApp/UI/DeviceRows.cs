@@ -109,7 +109,9 @@ public sealed class DeviceRow : Row<DeviceSnapshot>
     /// <summary>Pausing one device makes no difference while all of sync is paused.</summary>
     private bool HasActions => !Value.IsSyncPaused;
     public bool CanResume => HasActions && !Value.Device.Connected;
-    public bool CanPause => HasActions && Value.Device.Connected;
+    /// <summary>Unpairing is all that helps then, so it is offered instead of the rest.</summary>
+    public bool NeedsPairing => Status == DeviceStatus.NeedsPairing;
+    public bool CanPause => HasActions && Value.Device.Connected && !NeedsPairing;
     public bool CanSend => CanPause && Status is DeviceStatus.Connected or DeviceStatus.SendOnly;
     public bool ShowsCheckAgain => CanPause && !CanSend;
     public bool CanCheckAgain => Status != DeviceStatus.Checking;

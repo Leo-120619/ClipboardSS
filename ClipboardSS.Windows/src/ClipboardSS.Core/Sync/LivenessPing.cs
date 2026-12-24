@@ -20,6 +20,11 @@ public enum PingOutcome
     /// freshness window. Unauthenticated, so it never proves liveness.
     /// </summary>
     ClockSkew,
+    /// <summary>
+    /// The host says it is the expected device but answered 401: it has no pairing with us, or another one.
+    /// Unauthenticated, so it only explains why there is no pong.
+    /// </summary>
+    NotPaired,
 }
 
 /// <summary>Inner payload of a <c>ping</c> envelope: only the <c>sentAt</c> the seal helpers stamp.</summary>
@@ -55,13 +60,47 @@ public static class LivenessPing
                 JsonSerializer.SerializeToUtf8Bytes(envelope, WireJson.Options));
             var response = HttpCodec.ParseResponse(
                 await send(HttpCodec.EncodeRequest(request, $"{host}:51888"), cancellationToken));
-            return EvaluatePong(response.StatusCode, response.Body, envelope.Nonce, deviceId, localDeviceId, pairKey, now);
+            var outcome = EvaluatePong(response.StatusCode, response.Body, envelope.Nonce, deviceId, localDeviceId, pairKey, now);
+            // The address may belong to another ClipboardSS device by now, which does not know us either.
+            return outcome == PingOutcome.NotPaired
+                && (await IdentifyAsync(host, send, cancellationToken))?.Id != deviceId
+                    ? PingOutcome.Unverified
+                    : outcome;
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             return PingOutcome.Unverified;
         }
     }
+
+    /// <summary>
+    /// Asks <paramref name="host"/> over <c>GET /v1/id</c> which device it is. Unauthenticated: it only nominates
+    /// the host. Null when no ClipboardSS device answers there.
+    /// </summary>
+    public static async Task<Peer?> IdentifyAsync(
+        string host, Func<byte[], CancellationToken, Task<byte[]>> send, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var request = new HttpRequest("GET", "/v1/id", new Dictionary<string, string>(), []);
+            var response = HttpCodec.ParseResponse(
+                await send(HttpCodec.EncodeRequest(request, $"{host}:51888"), cancellationToken));
+            if (response.StatusCode != 200) return null;
+            var identity = JsonSerializer.Deserialize<IdentityResponse>(response.Body, WireJson.Options);
+            return identity is null || identity.DeviceId == Guid.Empty
+                ? null
+                : new Peer(
+                    identity.DeviceId,
+                    string.IsNullOrEmpty(identity.DeviceName) ? host : identity.DeviceName,
+                    host, 51888, identity.V ?? 1);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    private sealed record IdentityResponse(Guid DeviceId, string? DeviceName, int? V);
 
     /// <summary>
     /// Caller-side validation: 200, a v2 <c>pong</c> envelope from <paramref name="deviceId"/> sealed to us,
@@ -79,6 +118,8 @@ public static class LivenessPing
         // 404: a v1 server has no ping route, so it is an older protocol, not "offline".
         if (statusCode is 426 or 404) return PingOutcome.UpgradeRequired;
         if (WireProtocol.IsStaleResponse(statusCode, body)) return PingOutcome.ClockSkew;
+        // Pings are answered even while the other device has us paused, so this can only be about the pairing.
+        if (statusCode == 401) return PingOutcome.NotPaired;
         if (statusCode != 200) return PingOutcome.Unverified;
         try
         {

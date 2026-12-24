@@ -762,6 +762,13 @@ class _DeviceCard extends StatelessWidget {
             icon: const Icon(Icons.play_arrow_rounded, size: 18),
             label: const Text('Resume'),
           )
+        else if (status == DeviceStatus.needsPairing)
+          // Nothing else helps then.
+          FilledButton.tonalIcon(
+            onPressed: onUnpair,
+            icon: const Icon(Icons.link_off_rounded, size: 18),
+            label: const Text('Unpair…'),
+          )
         else ...[
           if (canSend)
             FilledButton.tonalIcon(

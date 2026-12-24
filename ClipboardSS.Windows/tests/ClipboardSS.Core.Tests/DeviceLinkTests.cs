@@ -14,8 +14,8 @@ public sealed class DeviceLinkTests
 
     private static DeviceStatus Status(
         bool paused = false, bool needsUpdate = false, bool clockOutOfSync = false,
-        bool reachable = false, bool heard = false, bool checking = false) =>
-        DeviceStatuses.Resolve(paused, needsUpdate, clockOutOfSync, reachable, heard, checking);
+        bool reachable = false, bool heard = false, bool checking = false, bool notPaired = false) =>
+        DeviceStatuses.Resolve(paused, needsUpdate, clockOutOfSync, reachable, heard, checking, notPaired);
 
     private void Check(int seconds, bool answered, bool definite = false) =>
         _tracker.NoteCheck(Id, _tracker.BeginCheck(), answered, At(seconds), definite);
@@ -44,6 +44,17 @@ public sealed class DeviceLinkTests
         Assert.Equal(DeviceStatus.Paused, Status(paused: true, needsUpdate: true, reachable: true, heard: true));
         Assert.Equal(DeviceStatus.NeedsUpdate, Status(needsUpdate: true, clockOutOfSync: true));
         Assert.Equal(DeviceStatus.ClockOutOfSync, Status(clockOutOfSync: true, heard: true));
+    }
+
+    [Fact]
+    public void ARefusalOnlyExplainsWhyADeviceIsOffline()
+    {
+        Assert.Equal(DeviceStatus.NeedsPairing, Status(notPaired: true));
+        Assert.Equal(DeviceStatus.Paused, Status(notPaired: true, paused: true));
+        Assert.Equal(DeviceStatus.Checking, Status(notPaired: true, checking: true));
+        // Anyone can send a refusal; what the device itself sent with our key says otherwise.
+        Assert.Equal(DeviceStatus.ReceiveOnly, Status(notPaired: true, heard: true));
+        Assert.Equal(DeviceStatus.SendOnly, Status(notPaired: true, reachable: true));
     }
 
     [Fact]

@@ -162,6 +162,10 @@ class LivenessReport {
   /// valid pong.
   final Set<String> clockSkew = {};
 
+  /// Canonical ids of devices that answered that they have no pairing with us, and no
+  /// valid pong.
+  final Set<String> notPaired = {};
+
   Set<String> get onlineIds => verifiedHosts.keys.toSet();
 
   void merge(LivenessReport other) {
@@ -173,6 +177,9 @@ class LivenessReport {
       ..removeAll(verifiedHosts.keys);
     clockSkew
       ..addAll(other.clockSkew)
+      ..removeAll(verifiedHosts.keys);
+    notPaired
+      ..addAll(other.notPaired)
       ..removeAll(verifiedHosts.keys);
   }
 }
@@ -223,14 +230,14 @@ Future<LivenessReport> verifyDevice(
     }
     switch (outcome) {
       case PingOutcome.alive:
-        report.verifiedHosts[id] = host;
-        report.upgradeRequired.remove(id);
-        report.clockSkew.remove(id);
-        return report;
+        // Whatever another host said in its name does not matter then.
+        return LivenessReport()..verifiedHosts[id] = host;
       case PingOutcome.upgradeRequired:
         report.upgradeRequired.add(id);
       case PingOutcome.clockSkew:
         report.clockSkew.add(id);
+      case PingOutcome.notPaired:
+        report.notPaired.add(id);
       case PingOutcome.unverified:
         break;
     }
@@ -393,6 +400,10 @@ class AppState extends ChangeNotifier {
   /// Paired devices whose last ping was refused as stale: their clock disagrees with
   /// ours. Shown as "Clock out of sync"; never makes a device online or moves its host.
   final Set<String> clockSkewDeviceIds = {};
+
+  /// Canonical ids of paired devices that last answered that they have no pairing with
+  /// this one.
+  final Set<String> notPairedDeviceIds = {};
 
   /// Which paired devices answer us and which reach us, and since when.
   final DeviceLinkTracker links = DeviceLinkTracker();
@@ -746,6 +757,7 @@ class AppState extends ChangeNotifier {
     links.forgetCheck(device.id);
     outdatedDeviceIds.remove(device.id);
     clockSkewDeviceIds.remove(device.id);
+    notPairedDeviceIds.remove(device.id);
     notifyListeners();
     unawaited(checkDevice(device.id));
   }
@@ -967,6 +979,7 @@ class AppState extends ChangeNotifier {
     activity.retain(paired);
     outdatedDeviceIds.retainAll(paired);
     clockSkewDeviceIds.retainAll(paired);
+    notPairedDeviceIds.retainAll(paired);
   }
 
   /// Pings the device at its mDNS and stored addresses; failing that, sweeps the
@@ -1023,12 +1036,20 @@ class AppState extends ChangeNotifier {
         .getKey(device.id)
         .catchError((Object _) => null);
     if (key == null) return PingOutcome.unverified;
-    return LivenessPing.ping(
+    final outcome = await LivenessPing.ping(
       deviceId: device.id,
       localDeviceId: identity.id,
       pairKey: key,
       post: (body) => SubnetSweeper.postPing(host, body, client: client),
     );
+    if (outcome != PingOutcome.notPaired) return outcome;
+    // The address may belong to another ClipboardSS device by now, which does not know
+    // us either.
+    final answering = await SubnetSweeper.probeHost(host, client: client);
+    return answering != null &&
+            canonicalDeviceId(answering.id) == canonicalDeviceId(device.id)
+        ? outcome
+        : PingOutcome.unverified;
   };
 
   /// The only place a paired device becomes reachable, has its stored host changed,
@@ -1070,12 +1091,16 @@ class AppState extends ChangeNotifier {
       if (links.isReachable(id)) {
         outdatedDeviceIds.remove(id);
         clockSkewDeviceIds.remove(id);
+        notPairedDeviceIds.remove(id);
         continue;
       }
       if (report.upgradeRequired.contains(id)) outdatedDeviceIds.add(id);
       report.clockSkew.contains(id)
           ? clockSkewDeviceIds.add(id)
           : clockSkewDeviceIds.remove(id);
+      report.notPaired.contains(id)
+          ? notPairedDeviceIds.add(id)
+          : notPairedDeviceIds.remove(id);
     }
     // So that "Last seen" survives a restart.
     if (before.difference(links.reachableIds).isNotEmpty) {
@@ -1105,6 +1130,7 @@ class AppState extends ChangeNotifier {
     checking:
         _checkingIds.contains(canonicalDeviceId(device.id)) ||
         links.isSettling(device.id, _now()),
+    notPaired: notPairedDeviceIds.contains(canonicalDeviceId(device.id)),
   );
 
   /// Whether [id] advertises an older wire protocol (see [deviceNeedsUpdate]).
@@ -1124,6 +1150,9 @@ class AppState extends ChangeNotifier {
     if (isDeviceOutdated(id)) return updateOtherDeviceMessage;
     final name = pairedDevice(id)?.name ?? 'That device';
     if (isDeviceClockSkewed(id)) return clockOutOfSyncMessage([name]);
+    if (notPairedDeviceIds.contains(canonicalDeviceId(id))) {
+      return DeviceStatus.needsPairing.advice(name)!;
+    }
     return 'Could not reach $name. Open ClipboardSS on it, on the same Wi-Fi.';
   }
 

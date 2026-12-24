@@ -2,10 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Text.Json;
-using ClipboardSS.Core.Json;
 using ClipboardSS.Core.Models;
-using ClipboardSS.Core.Protocol;
 using ClipboardSS.Core.Sync;
 
 namespace ClipboardSS.App.Net;
@@ -97,27 +94,18 @@ public sealed class SubnetSweeper(TimeSpan? timeout = null, int concurrency = 32
     {
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(_timeout);
+        var transport = new TcpPeerTransport(_timeout);
+        var target = new Peer(Guid.Empty, host, host, 51888);
         try
         {
-            var transport = new TcpPeerTransport(_timeout);
-            var probe = new Peer(Guid.Empty, host, host, 51888);
-            var request = new HttpRequest("GET", "/v1/id", new Dictionary<string, string>(), []);
-            var responseBytes = await transport.SendAsync(
-                HttpCodec.EncodeRequest(request, $"{host}:51888"),
-                probe,
-                cancellationToken: timeoutSource.Token);
-            var response = HttpCodec.ParseResponse(responseBytes);
-            if (response.StatusCode != 200) return null;
-            var identity = JsonSerializer.Deserialize<IdentityResponse>(response.Body, WireJson.Options);
-            return identity is null
-                ? null
-                : new Peer(identity.DeviceId, identity.DeviceName, host, 51888, identity.V ?? 1);
+            return await LivenessPing.IdentifyAsync(
+                host,
+                (bytes, token) => transport.SendAsync(bytes, target, cancellationToken: token),
+                timeoutSource.Token);
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return null;
         }
     }
-
-    private sealed record IdentityResponse(Guid DeviceId, string DeviceName, int? V);
 }

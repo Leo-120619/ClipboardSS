@@ -26,6 +26,8 @@ public enum DeviceStatus
     /// <summary>It reaches us, but we cannot reach it.</summary>
     ReceiveOnly,
     Checking,
+    /// <summary>It answers, but was unpaired there.</summary>
+    NeedsPairing,
     Offline,
 }
 
@@ -34,8 +36,9 @@ public static class DeviceStatuses
     /// <param name="reachable">It answers our pings.</param>
     /// <param name="heard">It contacted us within <see cref="DeviceLinkTracker.InboundFreshness"/>.</param>
     /// <param name="checking">There is no final answer yet.</param>
+    /// <param name="notPaired">It refused our last ping. Anyone could say so, so it only explains an offline device.</param>
     public static DeviceStatus Resolve(
-        bool paused, bool needsUpdate, bool clockOutOfSync, bool reachable, bool heard, bool checking)
+        bool paused, bool needsUpdate, bool clockOutOfSync, bool reachable, bool heard, bool checking, bool notPaired)
     {
         if (paused) return DeviceStatus.Paused;
         if (needsUpdate) return DeviceStatus.NeedsUpdate;
@@ -43,7 +46,8 @@ public static class DeviceStatuses
         if (reachable && heard) return DeviceStatus.Connected;
         if (checking) return DeviceStatus.Checking;
         if (reachable) return DeviceStatus.SendOnly;
-        return heard ? DeviceStatus.ReceiveOnly : DeviceStatus.Offline;
+        if (heard) return DeviceStatus.ReceiveOnly;
+        return notPaired ? DeviceStatus.NeedsPairing : DeviceStatus.Offline;
     }
 
     public static string Label(this DeviceStatus status) => status switch
@@ -55,12 +59,14 @@ public static class DeviceStatuses
         DeviceStatus.SendOnly => "Send only",
         DeviceStatus.ReceiveOnly => "Receive only",
         DeviceStatus.Checking => "Checking\u2026",
+        DeviceStatus.NeedsPairing => "Needs pairing",
         _ => "Offline",
     };
 
     /// <summary>Whether the user can do something about it.</summary>
     public static bool IsWarning(this DeviceStatus status) => status is
-        DeviceStatus.NeedsUpdate or DeviceStatus.ClockOutOfSync or DeviceStatus.SendOnly or DeviceStatus.ReceiveOnly;
+        DeviceStatus.NeedsUpdate or DeviceStatus.ClockOutOfSync or DeviceStatus.NeedsPairing
+        or DeviceStatus.SendOnly or DeviceStatus.ReceiveOnly;
 
     /// <summary>What it means and what to do; null when the label says it all.</summary>
     public static string? Advice(this DeviceStatus status, string name) => status switch
@@ -72,6 +78,7 @@ public static class DeviceStatuses
             $"You can send to {name}, but it has not checked in here. Open ClipboardSS on {name}.",
         DeviceStatus.ReceiveOnly =>
             $"{name} can send here, but this device cannot reach it. Check for a firewall or VPN on {name}.",
+        DeviceStatus.NeedsPairing => $"{name} is no longer paired with this device. Unpair it here, then pair them again.",
         _ => null,
     };
 

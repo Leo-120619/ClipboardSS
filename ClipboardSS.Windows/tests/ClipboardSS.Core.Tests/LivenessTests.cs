@@ -171,19 +171,18 @@ public sealed class LivenessTests
 
     // --- protocol ---
 
-    private static ClipServerRouter Responder(byte[]? knownKey = null, ReplayGuard? replayGuard = null)
+    private static ClipServerRouter Responder(byte[]? knownKey = null, ReplayGuard? replayGuard = null, Guid? id = null)
     {
         var backend = new KeyBackend();
         backend.Keys[Local] = knownKey ?? Key;
-        return new ClipServerRouter(new DeviceIdentity(Device, "Mac"), backend, replayGuard);
+        return new ClipServerRouter(new DeviceIdentity(id ?? Device, "Mac"), backend, replayGuard);
     }
 
     private static Func<byte[], CancellationToken, Task<byte[]>> Wire(ClipServerRouter router) =>
         async (bytes, token) =>
         {
             var request = HttpCodec.ParseRequest(bytes);
-            Assert.Equal("POST", request.Method);
-            Assert.Equal(LivenessPing.Path, request.Path);
+            Assert.Contains((request.Method, request.Path), new[] { ("POST", LivenessPing.Path), ("GET", "/v1/id") });
             return HttpCodec.EncodeResponse(await router.RouteAsync(request, "127.0.0.1", token));
         };
 
@@ -197,10 +196,31 @@ public sealed class LivenessTests
     }
 
     [Fact]
-    public async Task ImpostorWithoutPairKeyIsUnverified()
+    public async Task ADeviceWithoutOurPairKeyIsNotPairedAndNeverAlive()
     {
-        var impostor = Responder(Enumerable.Repeat((byte)9, 32).ToArray());
-        Assert.Equal(PingOutcome.Unverified, await PingDevice(Wire(impostor)));
+        var otherKey = Enumerable.Repeat((byte)9, 32).ToArray();
+        Assert.Equal(PingOutcome.NotPaired, await PingDevice(Wire(Responder(otherKey))));
+        // Someone else at the device's old address has no pairing with us either, which says nothing about the device.
+        Assert.Equal(PingOutcome.Unverified, await PingDevice(Wire(Responder(otherKey, id: Guid.NewGuid()))));
+        // Refuses, and does not say who it is.
+        Assert.Equal(PingOutcome.Unverified, await PingDevice((_, _) => Task.FromResult(
+            HttpCodec.EncodeResponse(new HttpResponse(401, new Dictionary<string, string>(), [])))));
+    }
+
+    [Fact]
+    public async Task AHostSaysWhoItIs()
+    {
+        Task<Peer?> Identify(Func<byte[], CancellationToken, Task<byte[]>> send) =>
+            LivenessPing.IdentifyAsync("10.0.0.9", send, TestContext.Current.CancellationToken);
+        static Func<byte[], CancellationToken, Task<byte[]>> Answer(int status, string body) => (_, _) => Task.FromResult(
+            HttpCodec.EncodeResponse(new HttpResponse(status, new Dictionary<string, string>(), Encoding.UTF8.GetBytes(body))));
+
+        Assert.Equal(new Peer(Device, "Mac", "10.0.0.9", 51888), await Identify(Wire(Responder())));
+        Assert.Null(await Identify(Answer(200, "<html>A printer</html>")));
+        Assert.Null(await Identify(Answer(200, "{}")));
+        Assert.Null(await Identify(Answer(404, "")));
+        Assert.Null(await Identify((_, _) => throw new IOException("No route to host")));
+        Assert.True((await Identify(Answer(200, $"{{\"deviceId\":\"{Device}\",\"deviceName\":\"Old\"}}")))!.NeedsUpdate);
     }
 
     [Fact]
@@ -235,7 +255,7 @@ public sealed class LivenessTests
         Assert.Equal(PingOutcome.UpgradeRequired, LivenessPing.EvaluatePong(426, [], "AAAAAAAAAAAAAAAB", Device, Local, Key));
         Assert.Equal(PingOutcome.Unverified, LivenessPing.EvaluatePong(
             200, Encoding.UTF8.GetBytes("{\"deviceId\":\"x\",\"v\":2}"), "AAAAAAAAAAAAAAAB", Device, Local, Key));
-        Assert.Equal(PingOutcome.Unverified, LivenessPing.EvaluatePong(401, [], "AAAAAAAAAAAAAAAB", Device, Local, Key));
+        Assert.Equal(PingOutcome.NotPaired, LivenessPing.EvaluatePong(401, [], "AAAAAAAAAAAAAAAB", Device, Local, Key));
         Assert.Equal(PingOutcome.ClockSkew, LivenessPing.EvaluatePong(
             400, "{\"status\":\"stale\"}"u8.ToArray(), "AAAAAAAAAAAAAAAB", Device, Local, Key));
         Assert.Equal(PingOutcome.Unverified, LivenessPing.EvaluatePong(

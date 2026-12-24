@@ -320,11 +320,11 @@ void main() {
       expect(await ping(wire(await makeHandler())), PingOutcome.alive);
     });
 
-    test('an impostor without the pair key is not alive', () async {
+    test('a device without our pair key is not paired, never alive', () async {
       final impostor = await makeHandler(
         knownKey: SecretKey(List<int>.filled(32, 9)),
       );
-      expect(await ping(wire(impostor)), PingOutcome.unverified);
+      expect(await ping(wire(impostor)), PingOutcome.notPaired);
     });
 
     test(

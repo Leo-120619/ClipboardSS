@@ -41,6 +41,9 @@ enum DeviceStatus {
   /// It reaches us, but we cannot reach it.
   receiveOnly,
   checking,
+
+  /// It answers, but was unpaired there.
+  needsPairing,
   offline;
 
   String get label => switch (this) {
@@ -51,12 +54,17 @@ enum DeviceStatus {
     sendOnly => 'Send only',
     receiveOnly => 'Receive only',
     checking => 'Checking…',
+    needsPairing => 'Needs pairing',
     offline => 'Offline',
   };
 
   /// Whether the user can do something about it.
   bool get isWarning => switch (this) {
-    needsUpdate || clockOutOfSync || sendOnly || receiveOnly => true,
+    needsUpdate ||
+    clockOutOfSync ||
+    needsPairing ||
+    sendOnly ||
+    receiveOnly => true,
     paused || connected || checking || offline => false,
   };
 
@@ -69,6 +77,8 @@ enum DeviceStatus {
       'You can send to $name, but it has not checked in here. Open ClipboardSS on $name.',
     receiveOnly =>
       '$name can send here, but this device cannot reach it. Check for a firewall or VPN on $name.',
+    needsPairing =>
+      '$name is no longer paired with this device. Unpair it here, then pair them again.',
     connected || checking || offline => null,
   };
 }
@@ -86,6 +96,10 @@ DeviceStatus deviceStatus({
 
   /// There is no final answer yet.
   required bool checking,
+
+  /// It refused our last ping. Anyone could say so, so it only explains an offline
+  /// device.
+  required bool notPaired,
 }) {
   if (paused) return DeviceStatus.paused;
   if (needsUpdate) return DeviceStatus.needsUpdate;
@@ -93,7 +107,8 @@ DeviceStatus deviceStatus({
   if (reachable && heard) return DeviceStatus.connected;
   if (checking) return DeviceStatus.checking;
   if (reachable) return DeviceStatus.sendOnly;
-  return heard ? DeviceStatus.receiveOnly : DeviceStatus.offline;
+  if (heard) return DeviceStatus.receiveOnly;
+  return notPaired ? DeviceStatus.needsPairing : DeviceStatus.offline;
 }
 
 /// The address a request came from, in a form worth pinging back: IPv4-mapped IPv6

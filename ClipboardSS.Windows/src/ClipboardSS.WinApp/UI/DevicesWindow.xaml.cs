@@ -127,6 +127,12 @@ public partial class DevicesWindow : Wpf.Ui.Controls.FluentWindow
     private void Check_OnClick(object sender, RoutedEventArgs args) =>
         Run(() => _model.Devices.CheckDeviceAsync(RowOf<DeviceRow>(sender).Id));
 
+    private void Unpair_OnClick(object sender, RoutedEventArgs args)
+    {
+        var device = RowOf<DeviceRow>(sender);
+        Run(() => ConfirmUnpairAsync(device.Id, device.Name));
+    }
+
     private void SendFile_OnClick(object sender, RoutedEventArgs args)
     {
         var device = RowOf<DeviceRow>(sender);

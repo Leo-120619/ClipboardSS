@@ -19,6 +19,7 @@ void main() {
       bool reachable = false,
       bool heard = false,
       bool checking = false,
+      bool notPaired = false,
     }) => deviceStatus(
       paused: paused,
       needsUpdate: needsUpdate,
@@ -26,6 +27,7 @@ void main() {
       reachable: reachable,
       heard: heard,
       checking: checking,
+      notPaired: notPaired,
     );
 
     test('is connected only when both directions work', () {
@@ -58,6 +60,16 @@ void main() {
         status(clockOutOfSync: true, heard: true),
         DeviceStatus.clockOutOfSync,
       );
+    });
+
+    test('a refusal only explains why a device is offline', () {
+      expect(status(notPaired: true), DeviceStatus.needsPairing);
+      expect(status(notPaired: true, paused: true), DeviceStatus.paused);
+      expect(status(notPaired: true, checking: true), DeviceStatus.checking);
+      // Anyone can send a refusal; what the device itself sent with our key says
+      // otherwise.
+      expect(status(notPaired: true, heard: true), DeviceStatus.receiveOnly);
+      expect(status(notPaired: true, reachable: true), DeviceStatus.sendOnly);
     });
 
     test('explains every state the user can do something about', () {

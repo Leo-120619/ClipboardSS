@@ -67,6 +67,8 @@ public sealed class DeviceManager : IDisposable
     private readonly HashSet<Guid> _outdated = [];
     /// <summary>Devices whose last ping was refused as stale.</summary>
     private readonly HashSet<Guid> _clockSkewed = [];
+    /// <summary>Devices that last answered that they have no pairing with this one.</summary>
+    private readonly HashSet<Guid> _notPaired = [];
     /// <summary>Devices the user is waiting on after "Check connection" or "Resume".</summary>
     private readonly HashSet<Guid> _checking = [];
     /// <summary>Devices being pinged back because they contacted us while we could not reach them.</summary>
@@ -326,11 +328,14 @@ public sealed class DeviceManager : IDisposable
                 {
                     _outdated.Remove(id);
                     _clockSkewed.Remove(id);
+                    _notPaired.Remove(id);
                     continue;
                 }
                 if (report.UpgradeRequired.Contains(id)) _outdated.Add(id);
                 if (report.ClockSkew.Contains(id)) _clockSkewed.Add(id);
                 else _clockSkewed.Remove(id);
+                if (report.NotPaired.Contains(id)) _notPaired.Add(id);
+                else _notPaired.Remove(id);
             }
             lostOne = before.Except(_links.ReachableIds).Any();
         }
@@ -397,6 +402,7 @@ public sealed class DeviceManager : IDisposable
             _links.ForgetCheck(deviceId);
             _outdated.Remove(deviceId);
             _clockSkewed.Remove(deviceId);
+            _notPaired.Remove(deviceId);
             _reportedFailures.Remove(deviceId);
         }
         PublishStatuses(always: true);
@@ -424,6 +430,7 @@ public sealed class DeviceManager : IDisposable
             _activity.Retain(paired);
             _outdated.IntersectWith(paired);
             _clockSkewed.IntersectWith(paired);
+            _notPaired.IntersectWith(paired);
             _reportedFailures.Remove(deviceId);
             _batches.Remove(deviceId);
         }
@@ -725,7 +732,8 @@ public sealed class DeviceManager : IDisposable
         clockOutOfSync: _clockSkewed.Contains(device.Id),
         reachable: _links.IsReachable(device.Id),
         heard: _links.IsHeard(device.Id),
-        checking: _checking.Contains(device.Id) || _links.IsSettling(device.Id, now));
+        checking: _checking.Contains(device.Id) || _links.IsSettling(device.Id, now),
+        notPaired: _notPaired.Contains(device.Id));
 
     /// <summary>Raises <see cref="Changed"/> when a device's status is not what it last was.</summary>
     private void PublishStatuses(bool always = false)
@@ -752,6 +760,7 @@ public sealed class DeviceManager : IDisposable
         {
             if (DeviceLiveness.NeedsUpdate(device.Id, peers, _outdated, _links.ReachableIds)) return WireProtocol.UpdateOtherDeviceMessage;
             if (_clockSkewed.Contains(device.Id)) return WireProtocol.ClockOutOfSyncMessage([device.Name]);
+            if (_notPaired.Contains(device.Id)) return DeviceStatus.NeedsPairing.Advice(device.Name)!;
         }
         return $"Could not reach {device.Name}. Open ClipboardSS on it, on the same Wi-Fi.";
     }

@@ -148,6 +148,37 @@ void main() {
     },
   );
 
+  testWidgets('offers to unpair a device that was unpaired on the other side', (
+    tester,
+  ) async {
+    final state = await start(tester);
+    await tester.runAsync(() async {
+      lan.attach(
+        macHost,
+        (request) => request.url.path == 'v1/id'
+            ? Response.ok(
+                '{"deviceId":"$mac","deviceName":"MacBook Pro","v":2}',
+              )
+            : Response(401),
+      );
+      await lan.from(host, () => state.checkDevice(mac));
+    });
+    await open(tester, state);
+    expect(find.text('MacBook Pro: Needs pairing'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Devices'));
+    await settle(tester);
+    expect(find.text('Needs pairing'), findsOneWidget);
+    expect(find.text('Check again'), findsNothing);
+    expect(find.text('Pause'), findsNothing);
+
+    await tester.tap(find.text('Unpair…'));
+    await settle(tester);
+    await tester.tap(find.text('Unpair'));
+    await settle(tester);
+    expect(find.text('No devices yet'), findsOneWidget);
+  });
+
   testWidgets('says what became of a clip after the send sheet has closed', (
     tester,
   ) async {

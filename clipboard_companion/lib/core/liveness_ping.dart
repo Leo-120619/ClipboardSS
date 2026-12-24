@@ -21,6 +21,10 @@ enum PingOutcome {
   /// more than the freshness window. Unauthenticated, so it never proves liveness.
   clockSkew,
 
+  /// The host answered 401: it has no pairing with us, or another one. Unauthenticated,
+  /// and only about the paired device if the host says that it is that device.
+  notPaired,
+
   /// No evidence either way: unreachable, or an answer that is not a valid, fresh
   /// pong from the expected device for this ping.
   unverified,
@@ -98,6 +102,9 @@ class LivenessPing {
     if (statusCode == 400 && _status(body) == 'stale') {
       return PingOutcome.clockSkew;
     }
+    // Pings are answered even while the other device has us paused, so this can only be
+    // about the pairing.
+    if (statusCode == 401) return PingOutcome.notPaired;
     if (statusCode != 200) return PingOutcome.unverified;
     try {
       final envelope = ClipEnvelope.fromJson(

@@ -201,6 +201,8 @@
                                                    IsEnabled="{Binding CanCheckAgain}" Visibility="{Binding ShowsCheckAgain, Converter={StaticResource VisibleWhen}}" />
                                         <ui:Button Style="{StaticResource CardButton}" Content="Pause" Icon="{ui:SymbolIcon Pause24}" Click="Pause_OnClick"
                                                    Visibility="{Binding CanPause, Converter={StaticResource VisibleWhen}}" />
+                                        <ui:Button Style="{StaticResource CardButton}" Content="Unpair&#x2026;" Icon="{ui:SymbolIcon LinkDismiss24}" Click="Unpair_OnClick"
+                                                   Visibility="{Binding NeedsPairing, Converter={StaticResource VisibleWhen}}" />
                                     </WrapPanel>
                                 </StackPanel>
                             </Border>

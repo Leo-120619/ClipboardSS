@@ -102,6 +102,20 @@ public sealed class DeviceRowsTests
     }
 
     [Fact]
+    public void ADeviceThatNeedsPairingOffersToUnpair()
+    {
+        var row = Row(Snapshot(DeviceStatus.NeedsPairing));
+        Assert.Equal(("Needs pairing", Tone.Warning), (row.StatusLabel, row.Tone));
+        Assert.Equal("Phone is no longer paired with this device. Unpair it here, then pair them again.", row.Advice);
+        Assert.True(row.NeedsPairing);
+        Assert.False(row.CanPause || row.CanSend || row.ShowsCheckAgain || row.CanResume);
+
+        row = Row(Snapshot(DeviceStatus.Offline));
+        Assert.False(row.NeedsPairing);
+        Assert.True(row.CanPause);
+    }
+
+    [Fact]
     public void AFailedSendSaysWhenAndWhy()
     {
         var times = new DeviceTimes { LastFailedAt = Ago(0.5), LastFailure = "It could not be reached." };

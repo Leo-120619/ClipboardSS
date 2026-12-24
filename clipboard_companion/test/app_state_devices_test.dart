@@ -110,6 +110,27 @@ void main() {
     expect(statusOnPhone(), DeviceStatus.receiveOnly);
   });
 
+  test('a device that was unpaired on the other side says so', () async {
+    await pair();
+    await pc.unpairDevice(phone.identity.id);
+    for (var i = 0; i < 2; i++) {
+      now = now.add(const Duration(seconds: 8));
+      await phoneChecks();
+    }
+    expect(statusOnPhone(), DeviceStatus.needsPairing);
+    expect(
+      phone.unreachableMessage(pc.identity.id),
+      'PC is no longer paired with this device. Unpair it here, then pair them again.',
+    );
+
+    // Another device now has the PC's address: it does not know the phone, but it is
+    // not the PC.
+    final tablet = await startAppState(lan, host: pcHost, now: () => now);
+    addTearDown(tablet.dispose);
+    await phoneChecks();
+    expect(statusOnPhone(), DeviceStatus.offline);
+  });
+
   test('a clip is listed on both sides with the device and the time', () async {
     await pair();
     final summary = await phone.sendClip(clip('secret text'));
