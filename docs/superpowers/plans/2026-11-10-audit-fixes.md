@@ -17,7 +17,7 @@
   - Flutter companion (Android / iOS / Windows desktop): `clipboard_companion/lib`.
   - Windows: `ClipboardSS.Windows/src/ClipboardSS.Core`, `ClipboardSS.Windows/src/ClipboardSS.WinApp`; tests in `ClipboardSS.Windows/tests`.
 - The repo lives on iCloud Drive. `git status` and whole-tree `find`/`grep` can hang for minutes; scope searches to a subdirectory.
-- Line numbers below are from commit `338e25e`. Re-locate by symbol name if they have drifted.
+- Line numbers below are from commit `9330846`. Re-locate by symbol name if they have drifted.
 - Evidence level: only Task 1's crash was reproduced by running code. Every other finding comes from reading the source. Each task therefore starts with a failing test that reproduces the defect; if that test passes against the current code, stop and report instead of "fixing".
 - Nothing in this plan has been started.
 
