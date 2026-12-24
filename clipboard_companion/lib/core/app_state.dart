@@ -684,6 +684,11 @@ class AppState extends ChangeNotifier {
       _coreNetworkingStarted = true;
     }
 
+    await _startDiscovery();
+  }
+
+  Future<void> _startDiscovery() async {
+    if (!_coreNetworkingStarted || _syncPaused) return;
     _startLivenessTimer();
 
     if (_discoveryRunning) return;
@@ -790,12 +795,45 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _pauseSyncServices() async {
+    if (!_coreNetworkingStarted || !isReady) return;
+    await _stopDiscovery();
+    isReady = false;
+    notifyListeners();
+  }
+
+  Future<void> _stopDiscovery() async {
     if (!_coreNetworkingStarted || !_discoveryRunning) return;
     _stopLivenessTimer();
-    await peerBrowser.stop();
-    await peerAdvertiser.stop();
     _discoveryRunning = false;
-    isReady = false;
+    try {
+      await peerBrowser.stop();
+      await peerAdvertiser.stop();
+    } catch (e) {
+      debugPrint('mDNS discovery did not stop cleanly: $e');
+    }
+  }
+
+  static const syncPausedMessage = 'Sync is paused. Resume it to send.';
+
+  bool _syncPaused = false;
+
+  /// The user's own "Pause sync": until it is turned off, nothing is sent, and
+  /// clips and files from other devices are refused. Unlike [pauseSyncServices],
+  /// which only stops discovery while a phone has the app in the background.
+  bool get isSyncPaused => _syncPaused;
+
+  Future<void> setSyncPaused(bool paused) async {
+    if (_syncPaused == paused) return;
+    _syncPaused = paused;
+    pairedStore.syncPaused = paused;
+    notifyListeners();
+    if (paused) {
+      for (final token in _sendTokens.values) {
+        token.cancel();
+      }
+      if (_coreNetworkingStarted) await fileReceiver.stopReceiving();
+    }
+    await _enqueueNetworkTransition(paused ? _stopDiscovery : _startDiscovery);
     notifyListeners();
   }
 
@@ -1127,6 +1165,7 @@ class AppState extends ChangeNotifier {
 
   Future<ClipSendSummary> sendClip(ClipPayload clip) async {
     recordOutgoingClip(clip);
+    if (_syncPaused) return const ClipSendSummary.paused();
 
     // Broadcast
     final targets = composeSendTargets(
@@ -1164,6 +1203,11 @@ class AppState extends ChangeNotifier {
       pairedStore.devices.where((d) => resolvePeer(d.id) != null).toList();
 
   Future<bool> sendFileTo(File file, String deviceId) async {
+    if (_syncPaused) {
+      lastError = syncPausedMessage;
+      notifyListeners();
+      return false;
+    }
     final connected = await reconnectDevice(deviceId, reportError: false);
     // Checked after the reconnect probe, which records the advertised version.
     if (isDeviceOutdated(deviceId)) {

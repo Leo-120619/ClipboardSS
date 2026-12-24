@@ -161,6 +161,19 @@ public sealed class FileReceiver : IDisposable
         return new(200, "cancelled");
     }
 
+    /// <summary>
+    /// Stops receiving from this side: every transfer, or only those from <paramref name="fromDeviceId"/>.
+    /// The sender's next request is answered 410.
+    /// </summary>
+    public Task StopReceivingAsync(Guid? fromDeviceId = null, CancellationToken token = default) =>
+        UnderGateAsync(events =>
+        {
+            foreach (var (id, session) in _sessions
+                         .Where(pair => fromDeviceId is null || pair.Value.SourceDeviceId == fromDeviceId).ToArray())
+                Cancel(id, session.SourceDeviceId, events);
+            return Task.FromResult(new FileReceiveResult(200, "cancelled"));
+        }, token);
+
     public async Task CleanupExpiredAsync(CancellationToken token = default) { await _gate.WaitAsync(token); try { CleanupExpiredLocked(); } finally { _gate.Release(); } }
     private void CleanupExpiredLocked()
     {

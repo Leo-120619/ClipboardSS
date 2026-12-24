@@ -52,6 +52,7 @@ void main() {
 
   ClipboardSyncService makeService({
     Duration debounce = const Duration(milliseconds: 1),
+    bool Function()? isPaused,
   }) {
     return ClipboardSyncService(
       clipboard: clipboard,
@@ -62,6 +63,7 @@ void main() {
       },
       topClipHash: () => clips.isEmpty ? null : clips.first.contentHash,
       debounce: debounce,
+      isPaused: isPaused ?? () => false,
     );
   }
 
@@ -82,6 +84,19 @@ void main() {
     expect(broadcasts.single.text, 'hello');
     expect(broadcasts.single.contentHash, ContentHasher.textHash('hello'));
     expect(broadcasts.single.sourceDeviceName, 'Test PC');
+  });
+
+  test('nothing copied while sync is paused is ever sent', () async {
+    var paused = true;
+    final service = makeService(isPaused: () => paused);
+    clipboard.content = const WindowsClipboardContent.text('private');
+    await service.processClipboardChange();
+    expect(broadcasts, isEmpty);
+
+    paused = false;
+    clipboard.content = const WindowsClipboardContent.text('public');
+    await service.processClipboardChange();
+    expect(broadcasts.map((clip) => clip.text), ['public']);
   });
 
   test('content written by writeIncoming is not re-broadcast', () async {

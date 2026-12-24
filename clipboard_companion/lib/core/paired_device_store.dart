@@ -189,10 +189,16 @@ class PairedDeviceStore {
     );
   }
 
+  /// Set while the user has paused sync with every device. In-memory only.
+  bool syncPaused = false;
+
+  /// Whether content from [id] is accepted right now: neither the device nor
+  /// all of sync is paused.
   bool isConnected(String id) =>
-      devices
-          .where((device) => device.id == canonicalDeviceId(id))
-          .firstOrNull
-          ?.connected ??
-      false;
+      !syncPaused &&
+      (devices
+              .where((device) => device.id == canonicalDeviceId(id))
+              .firstOrNull
+              ?.connected ??
+          false);
 }

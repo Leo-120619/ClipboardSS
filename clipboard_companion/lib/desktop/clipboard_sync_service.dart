@@ -22,6 +22,7 @@ class ClipboardSyncService {
     required this.deviceName,
     required this.broadcast,
     required this.topClipHash,
+    this.isPaused = _never,
     this.debounce = const Duration(milliseconds: 300),
   });
 
@@ -31,7 +32,12 @@ class ClipboardSyncService {
 
   /// Content hash of the newest stored clip, used for duplicate suppression.
   final String? Function() topClipHash;
+
+  /// While true, clipboard changes are neither read nor sent.
+  final bool Function() isPaused;
   final Duration debounce;
+
+  static bool _never() => false;
 
   StreamSubscription<void>? _subscription;
   Timer? _pending;
@@ -50,6 +56,7 @@ class ClipboardSyncService {
   /// this service wrote or a duplicate of the newest clip.
   @visibleForTesting
   Future<void> processClipboardChange() async {
+    if (isPaused()) return;
     final WindowsClipboardContent? content;
     try {
       content = await clipboard.read();

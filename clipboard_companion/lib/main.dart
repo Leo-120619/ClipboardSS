@@ -57,6 +57,7 @@ void main() async {
       broadcast: appState.sendClip,
       topClipHash: () =>
           appState.clips.isEmpty ? null : appState.clips.first.contentHash,
+      isPaused: () => appState.isSyncPaused,
     );
     appState.onClipReceived = syncService.writeIncoming;
     syncService.start();
@@ -1136,6 +1137,7 @@ String _relativeTime(DateTime createdAt) {
 }
 
 String _sendSummaryMessage(ClipSendSummary summary) {
+  if (summary.syncPaused) return AppState.syncPausedMessage;
   if (summary.needsUpdateCount > 0) return updateOtherDeviceMessage;
   if (summary.clockOutOfSyncPeerNames.isNotEmpty) {
     return clockOutOfSyncMessage(summary.clockOutOfSyncPeerNames);

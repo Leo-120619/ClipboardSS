@@ -12,6 +12,9 @@ class ClipSendSummary {
   final int skippedUnpairedCount;
   final bool hasVisiblePeers;
 
+  /// Nothing was sent because the user has paused sync.
+  final bool syncPaused;
+
   /// Paired peers skipped or refused (426) because they run another protocol version.
   final int needsUpdateCount;
 
@@ -29,7 +32,17 @@ class ClipSendSummary {
     this.needsUpdateCount = 0,
     this.clockOutOfSyncPeerNames = const [],
     this.outcomes = const {},
+    this.syncPaused = false,
   });
+
+  const ClipSendSummary.paused()
+    : this(
+        successCount: 0,
+        failureCount: 0,
+        skippedUnpairedCount: 0,
+        hasVisiblePeers: false,
+        syncPaused: true,
+      );
 
   bool get hasPairedTargets => successCount + failureCount > 0;
 }

@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../core/app_state.dart';
 import '../core/models.dart';
+import '../core/safe_name.dart';
 
 /// Desktop chrome for the Windows peer: system tray icon with recent clips,
 /// close-to-tray window behavior, launch at login, and clean shutdown.
@@ -49,7 +50,6 @@ class DesktopShell with TrayListener, WindowListener {
 
   final AppState _appState;
   final Future<void> Function(ClipPayload clip) _copyToClipboard;
-  bool _syncPaused = false;
   Timer? _menuRefresh;
 
   void _onAppStateChanged() {
@@ -81,7 +81,7 @@ class DesktopShell with TrayListener, WindowListener {
           MenuItem.checkbox(
             key: 'pause',
             label: 'Pause sync',
-            checked: _syncPaused,
+            checked: _appState.isSyncPaused,
           ),
           MenuItem.checkbox(
             key: 'login',
@@ -97,7 +97,7 @@ class DesktopShell with TrayListener, WindowListener {
 
   String _clipLabel(ClipPayload clip) {
     if (clip.type == ClipType.image) {
-      return 'Image from ${clip.sourceDeviceName}';
+      return 'Image from ${SafeName.device(clip.sourceDeviceName)}';
     }
     final text = (clip.text ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
     return text.length <= 40 ? text : '${text.substring(0, 40)}…';
@@ -160,13 +160,7 @@ class DesktopShell with TrayListener, WindowListener {
   }
 
   Future<void> _togglePause() async {
-    if (_syncPaused) {
-      await _appState.resumeSyncServices();
-      _syncPaused = false;
-    } else {
-      await _appState.pauseSyncServices();
-      _syncPaused = true;
-    }
+    await _appState.setSyncPaused(!_appState.isSyncPaused);
     await _rebuildMenu();
   }
 

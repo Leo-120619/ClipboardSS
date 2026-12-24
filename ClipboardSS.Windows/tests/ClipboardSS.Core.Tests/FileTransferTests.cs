@@ -54,6 +54,29 @@ public sealed class FileTransferTests
     }
 
     [Fact]
+    public async Task StoppingFromThisSideDropsOnlyThatDevicesTransfers()
+    {
+        using var temp = new TemporaryDirectory();
+        using var receiver = new FileReceiver(Path.Combine(temp.Path, "parts"), () => temp.Path);
+        var events = new List<FileTransferProgress>();
+        receiver.TransferChanged += events.Add;
+        var bytes = new byte[] { 1, 2, 3 };
+        await receiver.OfferAsync(Offer("from-peer", bytes.Length, ContentHasherFor(bytes)), PairKey, Peer);
+        await receiver.OfferAsync(Offer("from-other", bytes.Length, ContentHasherFor(bytes)), PairKey, Other);
+
+        await receiver.StopReceivingAsync(Peer);
+
+        Assert.Equal(410, (await receiver.ChunkAsync("from-peer", 0, [])).StatusCode);
+        Assert.Equal("from-peer", Assert.Single(events, change => change.Status == FileTransferStatus.Cancelled).TransferId);
+        var body = FileTransferCrypto.SealChunk(FileTransferCrypto.DeriveFileKey(PairKey, "from-other"), 0, bytes);
+        Assert.Equal(200, (await receiver.ChunkAsync("from-other", 0, body)).StatusCode);
+
+        await receiver.StopReceivingAsync();
+        Assert.Equal(410, (await receiver.ChunkAsync("from-other", 0, body)).StatusCode);
+        Assert.Empty(Directory.GetFiles(Path.Combine(temp.Path, "parts")));
+    }
+
+    [Fact]
     public async Task DisguisedFileNameIsCleanedOnScreenAndOnDisk()
     {
         using var temp = new TemporaryDirectory();

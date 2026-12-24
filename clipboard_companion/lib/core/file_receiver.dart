@@ -266,6 +266,9 @@ class FileReceiver {
         key,
         offer.transferId,
       );
+      if (!pairedStore.isConnected(source)) {
+        throw StateError('paused while the offer was being accepted');
+      }
       final fileName = SafeName.file(offer.fileName);
       _sessions[offer.transferId] = _Session(
         offer: offer,
@@ -539,6 +542,23 @@ class FileReceiver {
       }
     }
     return FileTransferResponse(200, {'status': 'cancelled'});
+  }
+
+  /// Stops receiving from this side: every transfer, or only those from
+  /// [fromDeviceId]. The sender's next request is answered 410.
+  Future<void> stopReceiving({String? fromDeviceId}) async {
+    final source = fromDeviceId == null
+        ? null
+        : canonicalDeviceId(fromDeviceId);
+    final stopped = _sessions.entries
+        .where((e) => source == null || e.value.sourceDeviceId == source)
+        .toList();
+    _pruneCancelled();
+    for (final entry in stopped) {
+      _cancelled[entry.key] = now();
+      await _destroy(entry.key, entry.value);
+      _emit(FileTransferReceiveEvent('cancelled', entry.key));
+    }
   }
 
   // MARK: - Garbage collection

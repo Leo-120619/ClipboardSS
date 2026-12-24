@@ -60,6 +60,44 @@ void main() {
     expect(await File('${destDir.path}/file.bin').readAsBytes(), data);
   });
 
+  test('stopping from this side ends a transfer that is under way', () async {
+    final (receiver, _, _) = await makeReceiver();
+    final events = <String>[];
+    receiver.events.listen((e) => events.add('${e.type} ${e.transferId}'));
+    final t = await prepareTransfer(
+      data: data,
+      chunkSize: 4,
+      peerId: peerId,
+      key: key,
+    );
+    await receiver.handleOffer(t.offer);
+
+    await receiver.stopReceiving(fromDeviceId: 'someone-else');
+    expect(
+      (await receiver.handleChunk(t.transferId, 0, t.chunks[0])).statusCode,
+      200,
+    );
+
+    await receiver.stopReceiving(fromDeviceId: peerId.toUpperCase());
+    final refused = await receiver.handleChunk(t.transferId, 1, t.chunks[1]);
+    expect(refused.statusCode, 410);
+    await pumpEventQueue();
+    expect(events.last, 'cancelled ${t.transferId}');
+  });
+
+  test('a file offered while sync is paused is refused', () async {
+    final (receiver, _, _) = await makeReceiver();
+    final t = await prepareTransfer(
+      data: data,
+      chunkSize: 4,
+      peerId: peerId,
+      key: key,
+    );
+    receiver.pairedStore.syncPaused = true;
+    final refused = await receiver.handleOffer(t.offer);
+    expect((refused.statusCode, statusOf(refused)), (401, 'paused'));
+  });
+
   test('a disguised file name is cleaned on screen and on disk', () async {
     final (receiver, destDir, _) = await makeReceiver();
     final started = receiver.events.firstWhere((e) => e.type == 'started');

@@ -128,6 +128,11 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         {
             if (_isSyncPaused == value) return;
             _isSyncPaused = value;
+            if (value)
+            {
+                foreach (var cancellation in _fileCancellations.Values.ToArray()) cancellation.Cancel();
+                _ = _fileReceiver.StopReceivingAsync();
+            }
             _livenessTimer.Change(
                 value ? Timeout.InfiniteTimeSpan : TimeSpan.Zero,
                 value ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(5));
@@ -550,6 +555,7 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
 
     private async Task SendFileCoreAsync(string path, Guid deviceId)
     {
+        if (IsSyncPaused) throw new InvalidOperationException("Sync is paused. Resume it to send.");
         var reachable = await ReconnectDeviceAsync(deviceId, false);
         // Checked after the reconnect probe, which records the advertised version.
         if (DeviceNeedsUpdate(deviceId)) throw new PeerNeedsUpdateException();
@@ -619,11 +625,11 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
     }
 
     public byte[]? GetPairKey(Guid deviceId) => PairingCoordinator.PairedStore.GetKey(deviceId);
-    public bool IsConnected(Guid deviceId) => PairingCoordinator.PairedStore.IsConnected(deviceId);
+    /// <summary>False while the device or all of sync is paused: the router then refuses clips and files with 401.</summary>
+    public bool IsConnected(Guid deviceId) => !IsSyncPaused && PairingCoordinator.PairedStore.IsConnected(deviceId);
 
     public ReceiveResult Receive(ClipPayload payload)
     {
-        if (IsSyncPaused) return new ReceiveResult(ReceiveStatus.Duplicate);
         return Application.Current.Dispatcher.Invoke(() =>
         {
             _lastWrittenHash = payload.Type switch

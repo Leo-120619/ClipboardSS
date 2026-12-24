@@ -189,6 +189,11 @@ Responder order: undecodable body `400`; `v` check `426`; sender not paired `401
 open failure `401`; replay guard (`400 {"status":"stale"}` / `409 {"status":"replayed"}`,
 the shared guard); then the pong. The responder's local **pause** switch is not checked:
 liveness reports reachability, and a paused device still refuses content with `401`.
+
+"Paused" means the user paused that device, or paused sync for every device ("Pause sync").
+Either way content is refused with `401`, never accepted and dropped: the sender must not be told
+a clip arrived when it did not. Pausing also ends transfers already under way (`410` to the
+sender's next chunk).
 (The `401` body is empty on the Mac and `{"status":"unauthorized"}` on Dart and C#.)
 
 Caller validation: the ping counts as **alive** only if all of these hold:
@@ -315,7 +320,7 @@ showing them (`SafeName` in all three; the test vectors are shared):
   scripts need them.
 - **Device names** also collapse whitespace (line breaks included) to single spaces, are cut to
   64 characters, and become `Unknown device` when nothing visible is left.
-- **File names** also keep only the part after the last `/` or `\\`, turn each line break into a
+- **File names** also keep only the part after the last `/` or `\`, turn each line break into a
   space, are cut before the extension to 240 UTF-8 bytes, and become `file` when empty, `.` or
   `..`. The Windows apps also remove `< > : " | ? *` and trailing dots and spaces, and put `_`
   before reserved names (`CON`, `NUL.txt`).
