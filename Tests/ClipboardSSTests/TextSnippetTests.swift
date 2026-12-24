@@ -70,91 +70,96 @@ struct TextSnippetTests {
 @Suite("Snippet paster")
 struct SnippetPasterTests {
     @Test("pastes the snippet after modifiers are released and restores the clipboard")
-    func pastesThenRestores() async throws {
-        let fixture = SnippetPasterFixture()
+    func pastesThenRestores() {
+        let fixture = SnippetPasterFixture(clipboard: "original")
         defer { fixture.release() }
-        fixture.pasteboard.clearContents()
-        fixture.pasteboard.setString("original", forType: .string)
         fixture.modifiersDown = true
 
         fixture.paster.paste("snippet")
 
-        #expect(fixture.pasteboard.string(forType: .string) == "snippet")
+        #expect(fixture.clipboard == "snippet")
         #expect(fixture.ignoredWrites == 1)
-        try await Task.sleep(for: .milliseconds(100))
+        fixture.advance(by: SnippetPaster.modifierReleaseTimeout / 2)
         #expect(fixture.pasteCount == 0, "Command-V must wait for the hot key's modifiers")
 
         fixture.modifiersDown = false
-        try await fixture.waitUntil { fixture.pasteCount == 1 }
-        #expect(fixture.pasteboard.string(forType: .string) == "snippet", "pasteboard still holds the snippet when Command-V goes out")
+        fixture.advance(by: SnippetPaster.modifierPollInterval)
+        #expect(fixture.pasteCount == 1)
+        #expect(fixture.clipboard == "snippet", "pasteboard still holds the snippet when Command-V goes out")
 
-        try await fixture.waitUntil { fixture.pasteboard.string(forType: .string) == "original" }
+        fixture.advance(by: SnippetPaster.restoreDelay / 2)
+        #expect(fixture.clipboard == "snippet", "the other app gets time to read it")
+        fixture.advance(by: SnippetPaster.restoreDelay / 2)
+        #expect(fixture.clipboard == "original")
         #expect(fixture.ignoredWrites == 2)
+        #expect(fixture.pasteCount == 1)
     }
 
     @Test("marks the snippet write as transient so clipboard managers skip it")
     func snippetWriteIsTransient() {
         let fixture = SnippetPasterFixture()
         defer { fixture.release() }
-        fixture.modifiersDown = true
 
         fixture.paster.paste("snippet")
 
         let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
         #expect(fixture.pasteboard.types?.contains(transient) == true)
-        #expect(fixture.pasteboard.string(forType: .string) == "snippet")
+        #expect(fixture.clipboard == "snippet")
     }
 
     @Test("sends Command-V anyway once the modifier wait times out")
-    func timesOutModifierWait() async throws {
+    func timesOutModifierWait() {
         let fixture = SnippetPasterFixture()
         defer { fixture.release() }
         fixture.modifiersDown = true
 
         fixture.paster.paste("snippet")
 
-        try await fixture.waitUntil(timeout: SnippetPaster.modifierReleaseTimeout + 1) { fixture.pasteCount == 1 }
+        fixture.advance(by: SnippetPaster.modifierReleaseTimeout - 0.1)
+        #expect(fixture.pasteCount == 0)
+        fixture.advance(by: 0.2)
+        #expect(fixture.pasteCount == 1)
     }
 
     @Test("leaves a copy the user made during the paste alone")
-    func userCopyIsNotOverwritten() async throws {
-        let fixture = SnippetPasterFixture()
+    func userCopyIsNotOverwritten() {
+        let fixture = SnippetPasterFixture(clipboard: "original")
         defer { fixture.release() }
-        fixture.pasteboard.clearContents()
-        fixture.pasteboard.setString("original", forType: .string)
 
         fixture.paster.paste("snippet")
-        try await fixture.waitUntil { fixture.pasteCount == 1 }
-        fixture.pasteboard.clearContents()
-        fixture.pasteboard.setString("user copy", forType: .string)
+        fixture.advance(by: SnippetPaster.modifierPollInterval)
+        #expect(fixture.pasteCount == 1)
+        fixture.clipboard = "user copy"
 
-        try await Task.sleep(for: .seconds(SnippetPaster.restoreDelay + 0.3))
-        #expect(fixture.pasteboard.string(forType: .string) == "user copy")
+        fixture.advance(by: SnippetPaster.restoreDelay * 2)
+        #expect(fixture.clipboard == "user copy")
         #expect(fixture.ignoredWrites == 1, "the user's copy must stay visible to the clipboard monitor")
     }
 
     @Test("two quick pastes restore the clipboard from before the first")
-    func quickPastesKeepOriginal() async throws {
-        let fixture = SnippetPasterFixture()
+    func quickPastesKeepOriginal() {
+        let fixture = SnippetPasterFixture(clipboard: "original")
         defer { fixture.release() }
-        fixture.pasteboard.clearContents()
-        fixture.pasteboard.setString("original", forType: .string)
 
         fixture.paster.paste("first")
-        try await fixture.waitUntil { fixture.pasteCount == 1 }
+        fixture.advance(by: SnippetPaster.modifierPollInterval)
+        #expect(fixture.pasteCount == 1)
+        fixture.advance(by: SnippetPaster.restoreDelay / 2)
         fixture.paster.paste("second")
-        try await fixture.waitUntil { fixture.pasteCount == 2 }
-        #expect(fixture.pasteboard.string(forType: .string) == "second")
+        fixture.advance(by: SnippetPaster.modifierPollInterval)
+        #expect(fixture.pasteCount == 2)
 
-        try await fixture.waitUntil { fixture.pasteboard.string(forType: .string) == "original" }
+        // The first paste would have restored by now.
+        fixture.advance(by: SnippetPaster.restoreDelay * 0.75)
+        #expect(fixture.clipboard == "second")
+        fixture.advance(by: SnippetPaster.restoreDelay / 4)
+        #expect(fixture.clipboard == "original")
     }
 
     @Test("a second snippet press before Command-V goes out keeps the original clipboard")
-    func secondSnippetPasteKeepsOriginalClipboard() async throws {
-        let fixture = SnippetPasterFixture()
+    func secondSnippetPasteKeepsOriginalClipboard() {
+        let fixture = SnippetPasterFixture(clipboard: "original")
         defer { fixture.release() }
-        fixture.pasteboard.clearContents()
-        fixture.pasteboard.setString("original", forType: .string)
         fixture.modifiersDown = true
 
         // Both presses land while the hot key's modifiers are still held, so the
@@ -163,50 +168,58 @@ struct SnippetPasterTests {
         fixture.paster.paste("second")
         fixture.modifiersDown = false
 
-        try await fixture.waitUntil { fixture.pasteCount == 1 }
-        try await fixture.waitUntil { fixture.pasteboard.string(forType: .string) != "second" }
-        #expect(fixture.pasteboard.string(forType: .string) == "original")
+        fixture.advance(by: SnippetPaster.modifierPollInterval)
+        #expect(fixture.pasteCount == 1)
+        #expect(fixture.clipboard == "second")
+        fixture.advance(by: SnippetPaster.restoreDelay)
+        #expect(fixture.clipboard == "original")
     }
 }
 
 @MainActor
 private final class SnippetPasterFixture {
-    let pasteboard: NSPasteboard
-    let paster: SnippetPaster
+    let pasteboard = NSPasteboard(name: NSPasteboard.Name("SnippetPasterTests-\(UUID().uuidString)"))
+    private(set) var paster: SnippetPaster!
     var modifiersDown = false
-    var pasteCount = 0
-    var ignoredWrites = 0
+    private(set) var pasteCount = 0
+    private(set) var ignoredWrites = 0
+    /// The paster's time. It only moves in `advance`, so a busy machine cannot make a test fail.
+    private var now = Date(timeIntervalSinceReferenceDate: 0)
+    private var scheduled: [(due: Date, work: DispatchWorkItem)] = []
 
-    init() {
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name("SnippetPasterTests-\(UUID().uuidString)"))
-        self.pasteboard = pasteboard
-        var sendPaste: () -> Void = {}
-        var modifiersAreDown: () -> Bool = { false }
+    var clipboard: String? {
+        get { pasteboard.string(forType: .string) }
+        set {
+            pasteboard.clearContents()
+            pasteboard.setString(newValue ?? "", forType: .string)
+        }
+    }
+
+    init(clipboard: String? = nil) {
+        if let clipboard { self.clipboard = clipboard }
         paster = SnippetPaster(
             pasteboard: pasteboard,
-            sendPaste: { sendPaste() },
-            modifiersAreDown: { modifiersAreDown() }
+            sendPaste: { [unowned self] in pasteCount += 1 },
+            modifiersAreDown: { [unowned self] in modifiersDown },
+            now: { [unowned self] in now },
+            runAfter: { [unowned self] delay, work in scheduled.append((now.addingTimeInterval(delay), work)) }
         )
-        sendPaste = { [unowned self] in self.pasteCount += 1 }
-        modifiersAreDown = { [unowned self] in self.modifiersDown }
-        paster.onPasteboardWritten = { [unowned self] in self.ignoredWrites += 1 }
+        paster.onPasteboardWritten = { [unowned self] in ignoredWrites += 1 }
     }
 
     func release() {
         pasteboard.releaseGlobally()
     }
 
-    func waitUntil(
-        timeout: TimeInterval = 2,
-        _ condition: @MainActor () -> Bool
-    ) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() {
-            if Date() >= deadline {
-                Issue.record("Timed out waiting for condition")
-                return
-            }
-            try await Task.sleep(for: .milliseconds(20))
+    /// Lets `interval` pass, running what comes due on the way.
+    func advance(by interval: TimeInterval) {
+        // Fractions of a second do not add up exactly.
+        let end = now.addingTimeInterval(interval + 0.000_001)
+        while let next = scheduled.indices.min(by: { scheduled[$0].due < scheduled[$1].due }), scheduled[next].due <= end {
+            let (due, work) = scheduled.remove(at: next)
+            now = due
+            work.perform()
         }
+        now = end
     }
 }

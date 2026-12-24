@@ -92,19 +92,29 @@ final class SnippetPaster {
     private let pasteboard: NSPasteboard
     private let sendPaste: () -> Void
     private let modifiersAreDown: () -> Bool
+    private let now: () -> Date
+    private let runAfter: (TimeInterval, DispatchWorkItem) -> Void
     private var pendingPaste: DispatchWorkItem?
     private var pendingRestore: DispatchWorkItem?
     private var savedItems: [[NSPasteboard.PasteboardType: Data]]?
     private var writtenChangeCount: Int?
 
+    /// - Parameters:
+    ///   - now, runAfter: the time, which tests move by hand.
     init(
         pasteboard: NSPasteboard = .general,
         sendPaste: @escaping () -> Void = { PasteEventSender.sendPasteShortcut() },
-        modifiersAreDown: @escaping () -> Bool = { SnippetPaster.hardwareModifiersAreDown() }
+        modifiersAreDown: @escaping () -> Bool = { SnippetPaster.hardwareModifiersAreDown() },
+        now: @escaping () -> Date = { Date() },
+        runAfter: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     ) {
         self.pasteboard = pasteboard
         self.sendPaste = sendPaste
         self.modifiersAreDown = modifiersAreDown
+        self.now = now
+        self.runAfter = runAfter
     }
 
     func paste(_ text: String) {
@@ -128,7 +138,7 @@ final class SnippetPaster {
         writtenChangeCount = pasteboard.changeCount
         onPasteboardWritten?()
 
-        waitForModifierRelease(deadline: Date().addingTimeInterval(Self.modifierReleaseTimeout))
+        waitForModifierRelease(deadline: now().addingTimeInterval(Self.modifierReleaseTimeout))
     }
 
     /// Command-V must not go out while the user is still holding the hot key's
@@ -136,7 +146,7 @@ final class SnippetPaster {
     private func waitForModifierRelease(deadline: Date) {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if self.modifiersAreDown(), Date() < deadline {
+            if self.modifiersAreDown(), self.now() < deadline {
                 self.waitForModifierRelease(deadline: deadline)
                 return
             }
@@ -145,7 +155,7 @@ final class SnippetPaster {
             self.scheduleRestore()
         }
         pendingPaste = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.modifierPollInterval, execute: work)
+        runAfter(Self.modifierPollInterval, work)
     }
 
     private func scheduleRestore() {
@@ -153,7 +163,7 @@ final class SnippetPaster {
             self?.restoreClipboard()
         }
         pendingRestore = restore
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay, execute: restore)
+        runAfter(Self.restoreDelay, restore)
     }
 
     private func restoreClipboard() {
