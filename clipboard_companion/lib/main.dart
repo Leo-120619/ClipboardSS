@@ -38,8 +38,6 @@ void main() async {
       clipboard: MethodChannelWindowsClipboard(),
       deviceName: () => appState.identity.name,
       broadcast: (clip) => appState.sendClip(clip, automatic: true),
-      topClipHash: () =>
-          appState.clips.isEmpty ? null : appState.clips.first.contentHash,
       isPaused: () => appState.isSyncPaused,
     );
     appState.onClipReceived = syncService.writeIncoming;

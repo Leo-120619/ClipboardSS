@@ -75,6 +75,9 @@ public sealed class DeviceManager : IDisposable
     private readonly HashSet<Guid> _probing = [];
     /// <summary>Failed clip sends the user was told about, until one to that device goes through.</summary>
     private readonly Dictionary<Guid, ClipDeliveryOutcome> _reportedFailures = [];
+    /// <summary>The hash of the clip each device was sent or sent us last. Forgotten when its status changes: until
+    /// then it may have copied something we were not told about.</summary>
+    private readonly Dictionary<Guid, string> _lastClips = [];
     /// <summary>Each device's status as last published, to notice when one changes.</summary>
     private Dictionary<Guid, DeviceStatus> _statuses = [];
     private readonly Dictionary<string, CancellationTokenSource> _sending = [];
@@ -431,6 +434,7 @@ public sealed class DeviceManager : IDisposable
             _clockSkewed.IntersectWith(paired);
             _notPaired.IntersectWith(paired);
             _reportedFailures.Remove(deviceId);
+            _lastClips.Remove(deviceId);
             _batches.Remove(deviceId);
         }
         SaveActivity();
@@ -440,8 +444,9 @@ public sealed class DeviceManager : IDisposable
     // Clips
 
     /// <summary>
-    /// Sends a copy to every device that is not paused. A device that is simply off is no news: it is neither
-    /// listed nor reported for every copy. Any other failure is reported once until a send gets through.
+    /// Sends a copy to every device that is not paused and does not have it already: Windows reports the same copy
+    /// again as it is pasted, or as the app it was made in quits. A device that is simply off is no news: it is
+    /// neither listed nor reported for every copy. Any other failure is reported once until a send gets through.
     /// </summary>
     public async Task<ClipSendReport> SendClipAsync(ClipItem clip, CancellationToken cancellationToken = default)
     {
@@ -453,11 +458,30 @@ public sealed class DeviceManager : IDisposable
         {
             if (_paused) return new([], null);
             startedAt = _clock();
-            targets = DeviceLiveness.SendTargets(devices, peers, _outdated, _links.ReachableIds);
+            targets = DeviceLiveness.SendTargets(devices, peers, _outdated, _links.ReachableIds)
+                .Where(target => _lastClips.GetValueOrDefault(target.Id) != clip.ContentHash)
+                .ToArray();
+            foreach (var target in targets) _lastClips[target.Id] = clip.ContentHash;
         }
-        // Off the caller's thread: encoding and sealing an image takes a while.
-        var deliveries = await Task.Run(
-            () => _clipSender.BroadcastAsync(clip, targets, cancellationToken), cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<ClipDelivery> deliveries = [];
+        try
+        {
+            // Off the caller's thread: encoding and sealing an image takes a while.
+            deliveries = await Task.Run(
+                () => _clipSender.BroadcastAsync(clip, targets, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Copying the same again tries again where it did not arrive.
+            var missed = targets.Select(target => target.Id).Except(deliveries
+                .Where(delivery => delivery.Outcome == ClipDeliveryOutcome.Delivered)
+                .Select(delivery => delivery.DeviceId));
+            lock (_gate)
+            {
+                foreach (var id in missed)
+                    if (_lastClips.GetValueOrDefault(id) == clip.ContentHash) _lastClips.Remove(id);
+            }
+        }
 
         var news = new List<ClipDelivery>();
         var listed = false;
@@ -498,6 +522,7 @@ public sealed class DeviceManager : IDisposable
         if (Find(sourceDeviceId) is not { } device) return;
         lock (_gate)
         {
+            _lastClips[device.Id] = payload.ContentHash;
             var now = _clock();
             _activity.Add(ClipEntry(payload.Type, device.Id, device.Name, ActivityDirection.Received, now) with
             {
@@ -745,8 +770,10 @@ public sealed class DeviceManager : IDisposable
             var now = _clock();
             _links.Refresh(now);
             var next = devices.ToDictionary(device => device.Id, device => StatusOf(device, peers, now));
-            var same = next.Count == _statuses.Count
-                && next.All(pair => _statuses.TryGetValue(pair.Key, out var status) && status == pair.Value);
+            var changed = next.Where(pair => !_statuses.TryGetValue(pair.Key, out var status) || status != pair.Value)
+                .Select(pair => pair.Key).ToArray();
+            foreach (var id in changed) _lastClips.Remove(id);
+            var same = changed.Length == 0 && next.Count == _statuses.Count;
             _statuses = next;
             if (same && !always) return;
         }

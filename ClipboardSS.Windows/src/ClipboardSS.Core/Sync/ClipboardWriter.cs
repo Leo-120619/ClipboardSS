@@ -9,7 +9,8 @@ public sealed class ClipboardWriterException(Guid clipId)
     public Guid ClipId { get; } = clipId;
 }
 
-public sealed class ClipboardWriter(IPasteboardClient pasteboard, ClipStore store)
+/// <param name="monitor">Told to skip the change each copy makes, so that it is not taken for one made in another app.</param>
+public sealed class ClipboardWriter(IPasteboardClient pasteboard, ClipStore store, ClipboardMonitor? monitor = null)
 {
     public void Copy(ClipItem clip)
     {
@@ -35,6 +36,7 @@ public sealed class ClipboardWriter(IPasteboardClient pasteboard, ClipStore stor
                 throw new ArgumentOutOfRangeException(nameof(clip));
         }
 
+        monitor?.IgnoreCurrentChange(clip.ContentHash);
         store.MarkCopied(clip.Id);
     }
 }

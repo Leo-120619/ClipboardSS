@@ -9,8 +9,7 @@ public enum ReceiveStatus
     Duplicate,
 }
 
-/// <param name="IsOnClipboard">False for a clip that was only listed, because a newer one had overtaken it.</param>
-public sealed record ReceiveResult(ReceiveStatus Status, ClipItem? Clip = null, bool IsOnClipboard = true);
+public sealed record ReceiveResult(ReceiveStatus Status, ClipItem? Clip = null);
 
 /// <summary>
 /// Which clip each device sent last. Every copy travels on its own, so a large picture can arrive after the text that
@@ -35,9 +34,13 @@ internal sealed class ClipOrder
 }
 
 /// <summary>Stores what paired devices send and puts it on the clipboard. Not thread-safe.</summary>
+/// <param name="monitor">
+/// Told to skip the change each clip makes to the clipboard, so that it is not taken for a copy and sent back.
+/// </param>
 public sealed class ClipReceiver(
     ClipStore store,
     IPasteboardClient pasteboard,
+    ClipboardMonitor? monitor = null,
     IImageValidator? imageValidator = null)
 {
     private readonly IImageValidator _imageValidator = imageValidator ?? new MagicNumberImageValidator();
@@ -90,15 +93,15 @@ public sealed class ClipReceiver(
                 throw new InvalidDataException("Unknown clip type.");
         }
 
-        var isNewest = _order.IsNewest(sourceDeviceId, sentAt);
-        if (isNewest)
+        if (_order.IsNewest(sourceDeviceId, sentAt))
         {
             pasteboard.ClearContents();
             write();
+            monitor?.IgnoreCurrentChange(clip.ContentHash);
         }
 
         return known.Contains(clip.Id)
-            ? new ReceiveResult(ReceiveStatus.Duplicate, IsOnClipboard: isNewest)
-            : new ReceiveResult(ReceiveStatus.Added, clip, isNewest);
+            ? new ReceiveResult(ReceiveStatus.Duplicate)
+            : new ReceiveResult(ReceiveStatus.Added, clip);
     }
 }

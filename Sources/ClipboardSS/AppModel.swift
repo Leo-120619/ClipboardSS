@@ -1499,7 +1499,7 @@ final class AppModel: ObservableObject {
                 ? .declined
                 : receiveBatch.decision(now: Date())
             if let known {
-                finishReceive(transferId, at: url, known)
+                finishReceive([(transferId, url)], known)
                 return
             }
             isAskingForFolder = true
@@ -1508,10 +1508,18 @@ final class AppModel: ObservableObject {
         receivesAwaitingPrompt.append((transferId, url))
     }
 
-    private func finishReceive(_ transferId: String, at url: URL, _ decision: ReceiveBatchDestination.Decision) {
+    /// Puts the files where the user wants them, then notifies. One after another, because two of them may
+    /// end up with the same name.
+    private func finishReceive(_ files: [(transferId: String, url: URL)], _ decision: ReceiveBatchDestination.Decision) {
         switch decision {
-        case let .folder(folder): onReceivedFileCompleted?(moveReceivedFile(transferId, from: url, to: folder))
-        case .declined: onReceivedFileCompleted?(url)
+        case let .folder(folder):
+            Task {
+                for file in files {
+                    onReceivedFileCompleted?(await moveReceivedFile(file.transferId, from: file.url, to: folder))
+                }
+            }
+        case .declined:
+            for file in files { onReceivedFileCompleted?(file.url) }
         }
     }
 
@@ -1527,7 +1535,7 @@ final class AppModel: ObservableObject {
         isAskingForFolder = false
         let waiting = receivesAwaitingPrompt
         receivesAwaitingPrompt = []
-        for file in waiting { finishReceive(file.transferId, at: file.url, answer) }
+        finishReceive(waiting, answer)
     }
 
     private func chooseFolder() -> ReceiveBatchDestination.Decision {
@@ -1568,18 +1576,22 @@ final class AppModel: ObservableObject {
 
     /// Moves a received file into `folder`, renaming it if the name is already taken there.
     /// Returns where it is now.
-    private func moveReceivedFile(_ transferId: String, from source: URL, to folder: URL) -> URL {
+    private func moveReceivedFile(_ transferId: String, from source: URL, to folder: URL) async -> URL {
         guard source.deletingLastPathComponent().standardizedFileURL != folder.standardizedFileURL else { return source }
-        let destination = FileReceiver.uniqueDestination(directory: folder, fileName: source.lastPathComponent)
         do {
-            try FileManager.default.moveItem(at: source, to: destination)
+            // To another drive, a large file takes a while.
+            let destination = try await Task.detached {
+                let destination = FileReceiver.uniqueDestination(directory: folder, fileName: source.lastPathComponent)
+                try FileManager.default.moveItem(at: source, to: destination)
+                return destination
+            }.value
+            activity.setSavedURL(transferId, destination)
+            activityChanged()
+            return destination
         } catch {
             lastError = error.localizedDescription
             return source
         }
-        activity.setSavedURL(transferId, destination)
-        activityChanged()
-        return destination
     }
 
     /// Periodically reaps idle receiver sessions; wired to the app's poll timer.

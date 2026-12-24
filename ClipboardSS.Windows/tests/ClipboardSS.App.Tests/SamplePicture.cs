@@ -6,10 +6,14 @@ namespace ClipboardSS.App.Tests;
 internal static class SamplePicture
 {
     /// <summary>A PNG of one pixel.</summary>
-    public static byte[] Png()
+    public static byte[] Png() => Encode(new PngBitmapEncoder());
+
+    /// <summary>A JPEG of one pixel.</summary>
+    public static byte[] Jpeg() => Encode(new JpegBitmapEncoder());
+
+    private static byte[] Encode(BitmapEncoder encoder)
     {
-        var pixel = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[4], 4);
-        var encoder = new PngBitmapEncoder { Frames = { BitmapFrame.Create(pixel) } };
+        encoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[4], 4)));
         using var stream = new MemoryStream();
         encoder.Save(stream);
         return stream.ToArray();

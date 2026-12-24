@@ -67,8 +67,9 @@ public static class LivenessPing
                     ? PingOutcome.Unverified
                     : outcome;
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             return PingOutcome.Unverified;
         }
     }
@@ -94,8 +95,9 @@ public static class LivenessPing
                     string.IsNullOrEmpty(identity.DeviceName) ? host : identity.DeviceName,
                     host, 51888, identity.V ?? 1);
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             return null;
         }
     }

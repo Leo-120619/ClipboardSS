@@ -316,6 +316,34 @@ void main() {
     );
   });
 
+  test('a pairing that cannot be read does not hold up the others', () async {
+    SharedPreferences.setMockInitialValues({});
+    final keys = FakePairKeyStorage();
+    final pairedStore = PairedDeviceStore(
+      await SharedPreferences.getInstance(),
+      keyStorage: keys,
+    );
+    final peers = [
+      Peer(id: 'broken', name: 'Old PC', host: '10.0.0.1', port: 51888),
+      Peer(id: 'mac', name: 'Mac', host: '10.0.0.2', port: 51888),
+    ];
+    for (final peer in peers) {
+      await pairedStore.addDevice(
+        PairedDevice(id: peer.id, name: peer.name),
+        SecretKey(List<int>.filled(32, 1)),
+      );
+    }
+    keys.unreadable = 'broken';
+    final sender = ClipSender(
+      identity: DeviceIdentity(id: 'me', name: 'Android'),
+      pairedStore: pairedStore,
+      client: MockClient((_) async => http.Response('OK', 200)),
+    );
+
+    final result = await sender.broadcast(_clip(), peers);
+    expect(result.message, 'Sent to Mac.');
+  });
+
   test('a clip that no device would take in is not sent', () async {
     SharedPreferences.setMockInitialValues({});
     final pairedStore = PairedDeviceStore(

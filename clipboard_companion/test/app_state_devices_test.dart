@@ -221,6 +221,40 @@ void main() {
     },
   );
 
+  test('a device is not sent what it already has', () async {
+    await pair();
+    Future<int> copyOnPc(String text) async => (await lan.from(
+      pcHost,
+      () => pc.sendClip(clip(text), automatic: true),
+    )).count(ClipDeliveryOutcome.delivered);
+
+    expect(await copyOnPc('one'), 1);
+    // Windows reports the same copy again as it is pasted, or as its app quits.
+    expect(await copyOnPc('one'), 0);
+    expect(pc.clips, hasLength(1));
+    await lan.from(phoneHost, () => phone.sendClip(clip('two')));
+    expect(await copyOnPc('two'), 0);
+    // Its clipboard holds something else by now.
+    expect(await copyOnPc('one'), 1);
+    // Sent by hand, it is sent.
+    await lan.from(pcHost, () => pc.sendClip(clip('one')));
+    expect(phone.clips.map((clip) => clip.text).take(3), ['one', 'one', 'two']);
+
+    // Copying the same again is how to try again.
+    lan.detach(phoneHost);
+    expect(await copyOnPc('three'), 0);
+    lan.from(
+      phoneHost,
+      () => lan.attach(phoneHost, phone.clipServer.buildHandler()),
+    );
+    expect(await copyOnPc('three'), 1);
+
+    // Nobody told the PC what the phone copied meanwhile.
+    await lan.from(pcHost, () => pc.setDevicePaused(phone.identity.id, true));
+    await lan.from(pcHost, () => pc.setDevicePaused(phone.identity.id, false));
+    expect(await copyOnPc('three'), 1);
+  });
+
   test('a paused device refuses, and the sender is told', () async {
     await pair();
     await lan.from(pcHost, () => pc.setDevicePaused(phone.identity.id, true));

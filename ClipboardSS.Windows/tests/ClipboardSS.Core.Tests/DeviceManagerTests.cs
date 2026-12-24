@@ -241,6 +241,31 @@ public sealed class DeviceManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task ADeviceIsNotSentWhatItAlreadyHas()
+    {
+        await PairAsync();
+        await _pc.Manager.SendClipAsync(Clip("one"), Token);
+        // Windows reports the same copy again as it is pasted, or as its app quits.
+        Assert.Empty((await _pc.Manager.SendClipAsync(Clip("one"), Token)).Deliveries);
+        await _phone.Manager.SendClipAsync(Clip("two"), Token);
+        Assert.Empty((await _pc.Manager.SendClipAsync(Clip("two"), Token)).Deliveries);
+        // Its clipboard holds something else by now.
+        Assert.Single((await _pc.Manager.SendClipAsync(Clip("one"), Token)).Deliveries);
+
+        // Copying the same again is how to try again.
+        _lan.SwitchedOff.Add(_phone.Host);
+        await _pc.Manager.SendClipAsync(Clip("three"), Token);
+        _lan.SwitchedOff.Clear();
+        var again = await _pc.Manager.SendClipAsync(Clip("three"), Token);
+        Assert.Equal(ClipDeliveryOutcome.Delivered, Assert.Single(again.Deliveries).Outcome);
+
+        // Nobody told us what it copied meanwhile.
+        await _pc.Manager.SetDevicePausedAsync(_phone.Identity.Id, true);
+        await _pc.Manager.SetDevicePausedAsync(_phone.Identity.Id, false);
+        Assert.Single((await _pc.Manager.SendClipAsync(Clip("three"), Token)).Deliveries);
+    }
+
+    [Fact]
     public async Task APausedDeviceRefusesAndTheSenderIsTold()
     {
         await PairAsync();

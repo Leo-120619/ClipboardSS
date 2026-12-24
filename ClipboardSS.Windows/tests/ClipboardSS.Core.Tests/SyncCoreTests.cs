@@ -23,16 +23,82 @@ public sealed class SyncCoreTests
         var store = new ClipStore(directory.Path);
         var monitor = new ClipboardMonitor(pasteboard, store);
 
-        monitor.Poll();
-        monitor.Poll();
+        Assert.Equal(ClipType.Image, monitor.Poll()?.Type);
+        Assert.Null(monitor.Poll());
+        Assert.Equal(ClipType.Image, Assert.Single(store.Items).Type);
 
-        Assert.Single(store.Items);
-        Assert.Equal(ClipType.Image, store.Items[0].Type);
-
-        pasteboard.ChangeCount = 2;
-        pasteboard.Snapshot = new ClipboardSnapshot("two", null);
-        monitor.Poll();
+        pasteboard.Copy("two");
+        Assert.Equal("two", monitor.Poll()?.Text);
         Assert.Equal([ClipType.Text, ClipType.Image], store.Items.Select(item => item.Type));
+
+        // Marked private by the app it was copied in, or a file.
+        pasteboard.Copy(null);
+        Assert.Null(monitor.Poll());
+    }
+
+    [Fact]
+    public void WhatTheAppItselfPutsOnTheClipboardIsNoCopy()
+    {
+        using var directory = new TemporaryDirectory();
+        var pasteboard = new FakePasteboard();
+        var store = new ClipStore(directory.Path);
+        var monitor = new ClipboardMonitor(pasteboard, store);
+        var receiver = new ClipReceiver(store, pasteboard, monitor);
+        var writer = new ClipboardWriter(pasteboard, store, monitor);
+
+        // The clipboard holds pictures as PNG, whatever they were received as.
+        pasteboard.ImageOnClipboard = [.. OnePixelPng, 0];
+        receiver.Receive(new ClipPayload
+        {
+            Id = Guid.NewGuid(),
+            Type = ClipType.Image,
+            CreatedAt = DateTimeOffset.UtcNow,
+            ImageBase64 = Convert.ToBase64String(OnePixelPng),
+            PreviewText = "",
+            ContentHash = "photo",
+            SourceDeviceName = "Phone",
+        }, Phone, DateTimeOffset.UtcNow);
+        Assert.Null(monitor.Poll());
+        Assert.Single(store.Items);
+
+        // What was copied before is a copy again.
+        pasteboard.Copy("mine");
+        Assert.Equal("mine", monitor.Poll()?.Text);
+        receiver.Receive(TextPayload("theirs"), Phone, DateTimeOffset.UtcNow);
+        Assert.Null(monitor.Poll());
+        pasteboard.Copy("mine");
+        Assert.Equal("mine", monitor.Poll()?.Text);
+
+        writer.Copy(store.Items.Single(item => item.Text == "theirs"));
+        Assert.Null(monitor.Poll());
+        pasteboard.Copy("mine");
+        Assert.Equal("mine", monitor.Poll()?.Text);
+    }
+
+    [Fact]
+    public void TheSameContentAgainAtOnceIsTheSameCopy()
+    {
+        using var directory = new TemporaryDirectory();
+        var now = DateTimeOffset.UtcNow;
+        var pasteboard = new FakePasteboard();
+        var store = new ClipStore(directory.Path);
+        var monitor = new ClipboardMonitor(pasteboard, store, () => now);
+        var receiver = new ClipReceiver(store, pasteboard, monitor);
+
+        pasteboard.Copy("hello");
+        Assert.NotNull(monitor.Poll());
+        // The app adds another format, which counts as a change.
+        now += TimeSpan.FromSeconds(1);
+        pasteboard.Copy("hello");
+        Assert.Null(monitor.Poll());
+        now += TimeSpan.FromSeconds(3);
+        pasteboard.Copy("hello");
+        Assert.Equal("hello", monitor.Poll()?.Text);
+
+        // Some tools write back every text without its formatting.
+        receiver.Receive(TextPayload("theirs"), Phone, now);
+        pasteboard.Copy("theirs");
+        Assert.Null(monitor.Poll());
     }
 
     [Fact]
@@ -84,8 +150,8 @@ public sealed class SyncCoreTests
         var receiver = new ClipReceiver(store, pasteboard);
         var copiedAt = DateTimeOffset.UtcNow;
 
-        Assert.True(receiver.Receive(TextPayload("copied second"), Phone, copiedAt.AddSeconds(2)).IsOnClipboard);
-        Assert.False(receiver.Receive(TextPayload("copied first"), Phone, copiedAt).IsOnClipboard);
+        receiver.Receive(TextPayload("copied second"), Phone, copiedAt.AddSeconds(2));
+        receiver.Receive(TextPayload("copied first"), Phone, copiedAt);
         Assert.Equal("copied second", pasteboard.LastText);
         Assert.Equal(["copied first", "copied second"], store.Items.Select(item => item.Text));
 
@@ -266,6 +332,26 @@ public sealed class SyncCoreTests
             [new Peer(pairedId, "Phone", "10.0.0.3", 51888)],
             TestContext.Current.CancellationToken);
         Assert.Equal([new ClipDelivery(pairedId, "Phone", ClipDeliveryOutcome.Unreachable, "timed out")], result);
+    }
+
+    [Fact]
+    public async Task OnePairingThatCannotBeReadDoesNotKeepAClipFromTheOthers()
+    {
+        using var directory = new TemporaryDirectory();
+        var (broken, phone) = (Guid.NewGuid(), Guid.NewGuid());
+        var keys = new InMemoryPairKeyStorage();
+        var pairedStore = new PairedDeviceStore(System.IO.Path.Combine(directory.Path, "paired.json"), keys);
+        foreach (var id in new[] { broken, phone })
+            pairedStore.AddDevice(new PairedDevice(id, "Phone"), Enumerable.Repeat((byte)9, 32).ToArray());
+        keys.Unreadable = broken;
+        var sender = new ClipSender(new DeviceIdentity(Guid.NewGuid(), "Windows"), pairedStore, new FakePeerTransport(), directory.Path);
+
+        var result = await sender.BroadcastAsync(
+            new ClipStore(directory.Path).AddText("hello"),
+            [new Peer(broken, "Old phone", "10.0.0.2", 51888), new Peer(phone, "Phone", "10.0.0.3", 51888)],
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal([new ClipDelivery(phone, "Phone", ClipDeliveryOutcome.Delivered)], result);
     }
 
     [Fact]
@@ -519,28 +605,53 @@ public sealed class SyncCoreTests
     {
         public long ChangeCount { get; set; }
         public ClipboardSnapshot Snapshot { get; set; } = new(null, null);
+        /// <summary>What a picture that is written to the clipboard is read as.</summary>
+        public byte[]? ImageOnClipboard { get; set; }
         public int ClearCount { get; private set; }
         public string? LastText { get; private set; }
         public byte[]? LastImageData { get; private set; }
         public long CurrentChangeCount() => ChangeCount;
         public ClipboardSnapshot ReadSnapshot() => Snapshot;
 
+        /// <summary>The user copies this in another app; null is something the app must not or cannot take.</summary>
+        public void Copy(string? text)
+        {
+            ChangeCount++;
+            Snapshot = new ClipboardSnapshot(text, null);
+        }
+
         public void ClearContents()
         {
+            ChangeCount++;
             ClearCount++;
             LastText = null;
             LastImageData = null;
+            Snapshot = new ClipboardSnapshot(null, null);
         }
 
-        public void WriteText(string text) => LastText = text;
-        public void WriteImageData(ReadOnlySpan<byte> data) => LastImageData = data.ToArray();
+        public void WriteText(string text)
+        {
+            ChangeCount++;
+            LastText = text;
+            Snapshot = new ClipboardSnapshot(text, null);
+        }
+
+        public void WriteImageData(ReadOnlySpan<byte> data)
+        {
+            ChangeCount++;
+            LastImageData = data.ToArray();
+            Snapshot = new ClipboardSnapshot(null, ImageOnClipboard ?? LastImageData);
+        }
     }
 
     private sealed class InMemoryPairKeyStorage : IPairKeyStorage
     {
         private readonly Dictionary<Guid, byte[]> _keys = [];
         public void StoreKey(ReadOnlySpan<byte> key, Guid deviceId) => _keys[deviceId] = key.ToArray();
-        public byte[]? GetKey(Guid deviceId) => _keys.GetValueOrDefault(deviceId)?.ToArray();
+        public Guid? Unreadable { get; set; }
+        public byte[]? GetKey(Guid deviceId) => deviceId == Unreadable
+            ? throw new IOException("The key cannot be read.")
+            : _keys.GetValueOrDefault(deviceId)?.ToArray();
         public void DeleteKey(Guid deviceId) => _keys.Remove(deviceId);
     }
 

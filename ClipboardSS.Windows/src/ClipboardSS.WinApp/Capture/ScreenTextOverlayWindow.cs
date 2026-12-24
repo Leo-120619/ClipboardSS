@@ -22,6 +22,11 @@ internal sealed class ScreenTextOverlayWindow : Window
     /// <summary>With a background, or else only the words would take the mouse and a drag could not start beside one.</summary>
     private readonly Canvas _canvas = new() { Background = Brushes.Transparent };
     private Point? _dragStart;
+    /// <summary>
+    /// The word that was pressed, and which click of a series that was. The release knows neither: it goes to the
+    /// canvas, which has taken the mouse by then.
+    /// </summary>
+    private (string? Id, int ClickCount) _pressed;
     private bool _dragged;
     private bool _dragExtending;
     private bool _closingFromController;
@@ -116,6 +121,7 @@ internal sealed class ScreenTextOverlayWindow : Window
     {
         if (IsActionControl(args.OriginalSource as DependencyObject)) return;
         _dragStart = PointToScreen(args.GetPosition(_canvas));
+        _pressed = (FindBlockId(args.OriginalSource as DependencyObject), args.ClickCount);
         _dragged = false;
         _dragExtending = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
         _canvas.CaptureMouse();
@@ -141,14 +147,12 @@ internal sealed class ScreenTextOverlayWindow : Window
         _dragStart = null;
         _canvas.ReleaseMouseCapture();
         if (_dragged) return;
-        if (IsActionControl(args.OriginalSource as DependencyObject)) return;
 
-        var id = FindBlockId(args.OriginalSource as DependencyObject);
-        if (id is null)
+        if (_pressed.Id is not { } id)
         {
             _selection.ClearSelection();
         }
-        else if (args.ClickCount >= 2)
+        else if (_pressed.ClickCount >= 2)
         {
             _selection.SelectLine(id);
         }

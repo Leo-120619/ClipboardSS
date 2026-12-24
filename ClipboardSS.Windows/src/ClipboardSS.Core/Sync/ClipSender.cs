@@ -37,7 +37,7 @@ public sealed class ClipSender(
     {
         var targets = peers
             .Where(peer => peer.Id != identity.Id)
-            .Select(peer => (Peer: peer, Key: pairedStore.GetKey(peer.Id)))
+            .Select(peer => (Peer: peer, Key: PairKey(peer.Id)))
             .Where(target => target.Key is not null)
             .Select(target => (target.Peer, Key: target.Key!))
             .ToArray();
@@ -66,6 +66,13 @@ public sealed class ClipSender(
             SourceDeviceName = identity.Name,
         };
         return await Task.WhenAll(targets.Select(target => SendAsync(payload, target.Peer, target.Key, cancellationToken)));
+    }
+
+    /// <summary>Null if there is none. One that cannot be read must not keep the clip from the other devices.</summary>
+    private byte[]? PairKey(Guid deviceId)
+    {
+        try { return pairedStore.GetKey(deviceId); }
+        catch (Exception) { return null; }
     }
 
     private async Task<ClipDelivery> SendAsync(ClipPayload payload, Peer peer, byte[] key, CancellationToken cancellationToken)

@@ -44,7 +44,35 @@ internal static partial class NativeMethods
     internal static partial bool ShowWindowAsync(IntPtr windowHandle, int command);
 
     [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool IsIconic(IntPtr windowHandle);
+
+    [LibraryImport("user32.dll")]
     internal static partial uint GetWindowThreadProcessId(IntPtr windowHandle, out uint processId);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetClassNameW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int GetClassName(IntPtr windowHandle, [Out] char[] name, int length);
+
+    internal static string GetClassName(IntPtr windowHandle)
+    {
+        var name = new char[256];
+        return new string(name, 0, GetClassName(windowHandle, name, name.Length));
+    }
+
+    internal delegate void WinEventCallback(
+        IntPtr hook, uint eventType, IntPtr windowHandle, int objectId, int childId, uint thread, uint time);
+
+    [LibraryImport("user32.dll")]
+    internal static partial IntPtr SetWinEventHook(
+        uint firstEvent, uint lastEvent, IntPtr module, WinEventCallback callback, uint process, uint thread, uint flags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool UnhookWinEvent(IntPtr hook);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool AllowSetForegroundWindow(uint processId);
 
     [LibraryImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
     private static partial IntPtr GetWindowLongPtr64(IntPtr windowHandle, int index);

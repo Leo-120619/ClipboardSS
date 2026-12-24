@@ -19,6 +19,7 @@ namespace ClipboardSS.App;
 public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisposable
 {
     private readonly ClipboardInterop _clipboard;
+    private readonly ClipboardMonitor _monitor;
     private readonly ClipboardWriter _writer;
     private readonly ClipReceiver _receiver;
     private readonly FileReceiver _fileReceiver;
@@ -32,12 +33,14 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
     private CancellationTokenSource? _clipboardDebounce;
     /// <summary>Cancels in-flight clip sends only when the app shuts down.</summary>
     private readonly CancellationTokenSource _lifetime = new();
-    private string? _lastWrittenHash;
-    private Guid? _lastBroadcastClipId;
     private string? _lastError;
     private IReadOnlyList<Peer> _sweptPeers = [];
     private bool _isScanning;
     private bool _disposed;
+    private readonly ReceiveBatchDestination _receiveBatch = new();
+    /// <summary>Received files that wait until the user has said where to save them.</summary>
+    private readonly List<DeviceActivity> _awaitingFolder = [];
+    private bool _isAskingForFolder;
 
     public AppModel(
         ClipStore store,
@@ -54,8 +57,9 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         PairingCoordinator = pairingCoordinator;
         Devices = devices;
         _clipboard = clipboard;
-        _writer = new ClipboardWriter(clipboard, store);
-        _receiver = new ClipReceiver(store, clipboard, new WicImageValidator());
+        _monitor = new ClipboardMonitor(clipboard, store);
+        _writer = new ClipboardWriter(clipboard, store, _monitor);
+        _receiver = new ClipReceiver(store, clipboard, _monitor, new WicImageValidator());
         _fileReceiver = fileReceiver;
         _mdns = mdns;
         _network = network;
@@ -64,7 +68,7 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         _clipboard.Changed += ClipboardChanged;
         Devices.Changed += QueueDevicesChanged;
         // Raised by the thread that is still answering the sender: a dialog must not hold it up.
-        Devices.FileReceived += received => _dispatcher.BeginInvoke(() => ProcessReceivedFile(received));
+        Devices.FileReceived += received => _dispatcher.BeginInvoke(() => ProcessReceivedFileAsync(received));
         Devices.Failed += message => _dispatcher.BeginInvoke(() => LastError = message);
         _mdns.PeersChanged += (_, _) =>
         {
@@ -112,6 +116,18 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         set => _ = Devices.SetSyncPausedAsync(value);
     }
 
+    /// <summary>The question for the first file received. Tests answer it themselves.</summary>
+    internal Func<MessageBoxResult> AskForReceivePreference { get; set; } = () => MessageBox.Show(
+        "Where should ClipboardSS save received files?\n\nYes: keep using Downloads\nNo: choose a folder\nCancel: ask every time",
+        "Received files", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+
+    /// <summary>The dialog for a folder: null when it was dismissed. Tests answer it themselves.</summary>
+    internal Func<string?> ChooseFolder { get; set; } = () =>
+    {
+        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "Choose where to save received files" };
+        return dialog.ShowDialog(Application.Current.MainWindow) == true ? dialog.FolderName : null;
+    };
+
     /// <summary>Where received files go, for the Devices window.</summary>
     public string ReceiveDestinationNote => _settings.Current switch
     {
@@ -130,7 +146,15 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
 
     public void Refresh()
     {
-        Store.CleanupExpiredClips();
+        try
+        {
+            Store.CleanupExpiredClips();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // A picture is still in use. Its clip stays listed, and the next refresh tries again.
+        }
+
         OnPropertyChanged(nameof(Clips));
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -169,7 +193,6 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
     {
         try
         {
-            _lastWrittenHash = clip.ContentHash;
             _writer.Copy(clip);
             Refresh();
             return true;
@@ -184,16 +207,21 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
     public void ReportError(string message) => LastError = message;
     public void ClearError() => LastError = null;
 
-    public void Delete(ClipItem clip)
-    {
-        Store.Delete(clip.Id);
-        Refresh();
-    }
+    public void Delete(ClipItem clip) => Change(() => Store.Delete(clip.Id));
 
-    public void SetPinned(ClipItem clip, bool pinned)
+    public void SetPinned(ClipItem clip, bool pinned) => Change(() => Store.SetPinned(clip.Id, pinned));
+
+    private void Change(Action change)
     {
-        Store.SetPinned(clip.Id, pinned);
-        Refresh();
+        try
+        {
+            change();
+            Refresh();
+        }
+        catch (Exception exception)
+        {
+            LastError = exception.Message;
+        }
     }
 
     public string ShowPairingCode() => PairingCoordinator.StartHosting();
@@ -320,14 +348,6 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         var received = _dispatcher.Invoke(() =>
         {
             var result = _receiver.Receive(payload, sourceDeviceId, sentAt);
-            // Windows reports this write as a change of the clipboard later on; it is not to be sent on.
-            if (result.IsOnClipboard) _lastWrittenHash = payload.Type switch
-            {
-                ClipType.Text when payload.Text is not null => ContentHasher.TextHash(payload.Text),
-                ClipType.Image when payload.ImageBase64 is not null =>
-                    ContentHasher.ImageHash(Convert.FromBase64String(payload.ImageBase64)),
-                _ => payload.ContentHash,
-            };
             Refresh();
             return result;
         });
@@ -390,7 +410,7 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
             await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
             // The debounce token only covers the wait above. Windows often raises a second clipboard
             // update for one copy; that must not cancel the send the first one started, because the
-            // second read is then suppressed as a duplicate and the clip would never be sent.
+            // monitor takes it for the same copy and the clip would never be sent.
             await await _dispatcher.InvokeAsync(() => ProcessClipboardChangeAsync(_lifetime.Token));
         }
         catch (OperationCanceledException)
@@ -400,11 +420,16 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
 
     private async Task ProcessClipboardChangeAsync(CancellationToken cancellationToken)
     {
-        if (IsSyncPaused) return;
-        ClipboardSnapshot snapshot;
+        if (IsSyncPaused)
+        {
+            _monitor.IgnoreCurrentChange();
+            return;
+        }
+
+        ClipItem? clip;
         try
         {
-            snapshot = _clipboard.ReadSnapshot();
+            clip = _monitor.Poll();
         }
         catch (Exception exception)
         {
@@ -412,28 +437,8 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
             return;
         }
 
-        string hash;
-        ClipItem clip;
-        if (snapshot.ImageData is { Length: > 0 } image)
-        {
-            hash = ContentHasher.ImageHash(image);
-            if (ShouldSuppress(hash)) return;
-            clip = Store.AddImageData(image, "png");
-        }
-        else if (!string.IsNullOrEmpty(snapshot.Text))
-        {
-            hash = ContentHasher.TextHash(snapshot.Text);
-            if (ShouldSuppress(hash)) return;
-            clip = Store.AddText(snapshot.Text);
-        }
-        else
-        {
-            return;
-        }
-
+        if (clip is null) return;
         Refresh();
-        if (_lastBroadcastClipId == clip.Id) return;
-        _lastBroadcastClipId = clip.Id;
         try
         {
             var report = await Devices.SendClipAsync(clip, cancellationToken);
@@ -450,9 +455,6 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         }
     }
 
-    private bool ShouldSuppress(string hash) =>
-        hash == _lastWrittenHash || hash == Store.Items.FirstOrDefault()?.ContentHash;
-
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 
@@ -467,49 +469,76 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
         });
     }
 
-    private void ProcessReceivedFile(DeviceActivity received)
+    /// <summary>
+    /// Applies the receive-folder preference to a finished file, then notifies. If the user has to be asked for
+    /// the folder first, the file waits for the answer, with all that finish meanwhile.
+    /// </summary>
+    private async Task ProcessReceivedFileAsync(DeviceActivity received)
     {
-        if (received.SavedPath is not { } path) return;
-        if (_settings.Current.ReceiveDestinationMode == ReceiveDestinationMode.Unset)
+        if (_settings.Current.ReceiveDestinationMode is ReceiveDestinationMode.Default or ReceiveDestinationMode.Folder)
         {
-            var choice = MessageBox.Show(
-                "Where should ClipboardSS save received files?\n\nYes: keep using Downloads\nNo: choose a folder\nCancel: ask every time",
-                "Received files", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
-            if (choice == MessageBoxResult.Yes)
-                _settings.Update(current => current with { ReceiveDestinationMode = ReceiveDestinationMode.Default, ReceiveDestinationPath = null });
-            else if (choice == MessageBoxResult.No)
-                ChooseReceiveFolder();
-            else
-                _settings.Update(current => current with { ReceiveDestinationMode = ReceiveDestinationMode.Ask, ReceiveDestinationPath = null });
+            _receivedFileNotifications.ShowReceivedFile(received.SavedPath!, received.DeviceName);
+            return;
         }
 
-        if (_settings.Current.ReceiveDestinationMode == ReceiveDestinationMode.Ask
-            && MoveReceivedFileAfterPrompt(path) is { } destination)
+        _awaitingFolder.Add(received);
+        if (_isAskingForFolder) return;
+        if (!_receiveBatch.TryGet(DateTimeOffset.UtcNow, out var folder))
         {
-            path = destination;
-            Devices.SetSavedPath(received.Id, path);
+            _isAskingForFolder = true;
+            try { folder = AskForFolder(); }
+            finally { _isAskingForFolder = false; }
+            // Timed from when the dialog closes, not from when it opened.
+            _receiveBatch.Record(folder, DateTimeOffset.UtcNow);
         }
-        _receivedFileNotifications.ShowReceivedFile(path, received.DeviceName);
+
+        var waiting = _awaitingFolder.ToArray();
+        _awaitingFolder.Clear();
+        foreach (var file in waiting)
+        {
+            var path = file.SavedPath!;
+            if (folder is not null && await MoveReceivedFileAsync(path, folder) is { } destination)
+            {
+                path = destination;
+                Devices.SetSavedPath(file.Id, path);
+            }
+            _receivedFileNotifications.ShowReceivedFile(path, file.DeviceName);
+        }
     }
 
-    private void ChooseReceiveFolder()
+    /// <summary>Where the files that just arrived should go, or null when they stay where they are.</summary>
+    private string? AskForFolder()
     {
-        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "Choose received files folder" };
-        if (dialog.ShowDialog(Application.Current.MainWindow) == true)
-            _settings.Update(current => current with { ReceiveDestinationMode = ReceiveDestinationMode.Folder, ReceiveDestinationPath = dialog.FolderName });
+        if (_settings.Current.ReceiveDestinationMode == ReceiveDestinationMode.Ask) return ChooseFolder();
+        switch (AskForReceivePreference())
+        {
+            case MessageBoxResult.Yes:
+                _settings.Update(current => current with { ReceiveDestinationMode = ReceiveDestinationMode.Default, ReceiveDestinationPath = null });
+                return null;
+            case MessageBoxResult.No:
+                var folder = ChooseFolder();
+                if (folder is not null)
+                    _settings.Update(current => current with { ReceiveDestinationMode = ReceiveDestinationMode.Folder, ReceiveDestinationPath = folder });
+                return folder;
+            default:
+                _settings.Update(current => current with { ReceiveDestinationMode = ReceiveDestinationMode.Ask, ReceiveDestinationPath = null });
+                return ChooseFolder();
+        }
     }
 
     /// <summary>Returns where the file went, or null when it stays where it is.</summary>
-    private string? MoveReceivedFileAfterPrompt(string path)
+    private async Task<string?> MoveReceivedFileAsync(string path, string folder)
     {
-        if (!File.Exists(path)) return null;
-        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = $"Save {Path.GetFileName(path)} to" };
-        if (dialog.ShowDialog(Application.Current.MainWindow) != true) return null;
+        if (!File.Exists(path) || string.Equals(Path.GetDirectoryName(path), folder, StringComparison.OrdinalIgnoreCase)) return null;
         try
         {
-            var destination = CollisionSafePath(dialog.FolderName, Path.GetFileName(path));
-            File.Move(path, destination);
-            return destination;
+            // To another drive, a large file takes a while.
+            return await Task.Run(() =>
+            {
+                var destination = CollisionSafePath(folder, Path.GetFileName(path));
+                File.Move(path, destination);
+                return destination;
+            });
         }
         catch (Exception exception)
         {

@@ -48,7 +48,7 @@ class TranscodingWindowsClipboard extends FakeWindowsClipboard {
 void main() {
   late FakeWindowsClipboard clipboard;
   late List<ClipPayload> broadcasts;
-  List<ClipPayload> clips = [];
+  late DateTime now;
 
   ClipboardSyncService makeService({
     Duration debounce = const Duration(milliseconds: 1),
@@ -57,20 +57,26 @@ void main() {
     return ClipboardSyncService(
       clipboard: clipboard,
       deviceName: () => 'Test PC',
-      broadcast: (clip) async {
-        broadcasts.add(clip);
-        clips.insert(0, clip);
-      },
-      topClipHash: () => clips.isEmpty ? null : clips.first.contentHash,
+      broadcast: (clip) async => broadcasts.add(clip),
       debounce: debounce,
       isPaused: isPaused ?? () => false,
+      now: () => now,
     );
   }
+
+  ClipPayload textClip(String text) => ClipPayload(
+    id: text,
+    type: ClipType.text,
+    createdAt: now,
+    text: text,
+    contentHash: ContentHasher.textHash(text),
+    sourceDeviceName: 'Mac',
+  );
 
   setUp(() {
     clipboard = FakeWindowsClipboard();
     broadcasts = [];
-    clips = [];
+    now = DateTime(2026, 12, 24);
   });
 
   test('new clipboard text is broadcast as a text clip', () async {
@@ -101,33 +107,53 @@ void main() {
 
   test('content written by writeIncoming is not re-broadcast', () async {
     final service = makeService();
-    final incoming = ClipPayload(
-      id: 'in-1',
-      type: ClipType.text,
-      createdAt: DateTime.now(),
-      text: 'from mac',
-      contentHash: ContentHasher.textHash('from mac'),
-      sourceDeviceName: 'Mac',
-    );
-
-    await service.writeIncoming(incoming);
+    await service.writeIncoming(textClip('from mac'));
     expect(clipboard.writtenTexts, ['from mac']);
 
-    // The write triggers WM_CLIPBOARDUPDATE -> processClipboardChange.
+    // The write triggers WM_CLIPBOARDUPDATE -> processClipboardChange, at times
+    // only once the PC has woken up again.
+    now = now.add(const Duration(hours: 1));
+    await service.processClipboardChange();
+    expect(broadcasts, isEmpty);
+    // Some tools write back every text without its formatting.
+    now = now.add(const Duration(seconds: 1));
     await service.processClipboardChange();
     expect(broadcasts, isEmpty);
   });
 
-  test('content matching the newest stored clip is not re-broadcast', () async {
+  test('what was copied before is a copy again', () async {
     final service = makeService();
-    clipboard.content = const WindowsClipboardContent.text('dup');
+    Future<void> copy(String text) async {
+      clipboard.content = WindowsClipboardContent.text(text);
+      await service.processClipboardChange();
+    }
 
+    await copy('mine');
+    await service.writeIncoming(textClip('theirs'));
+    await service.processClipboardChange();
+    await copy('mine');
+    await copy('theirs');
+    expect(broadcasts.map((clip) => clip.text), ['mine', 'mine', 'theirs']);
+
+    // Marked private by the app it was copied in, or a file.
+    clipboard.content = null;
+    await service.processClipboardChange();
+    await copy('theirs');
+    expect(broadcasts, hasLength(4));
+  });
+
+  test('the same content again at once is the same copy', () async {
+    final service = makeService();
+    clipboard.content = const WindowsClipboardContent.text('hello');
+    await service.processClipboardChange();
+    // The app adds another format, which counts as a change.
+    now = now.add(const Duration(seconds: 1));
     await service.processClipboardChange();
     expect(broadcasts, hasLength(1));
 
-    // Same content copied again: hash matches the top clip.
+    now = now.add(const Duration(seconds: 3));
     await service.processClipboardChange();
-    expect(broadcasts, hasLength(1));
+    expect(broadcasts, hasLength(2));
   });
 
   test('image clipboard content is broadcast as a PNG clip', () async {

@@ -412,6 +412,10 @@ class AppState extends ChangeNotifier {
   /// What was sent and received lately, saved across restarts.
   final DeviceActivityLog activity = DeviceActivityLog();
 
+  /// The hash of the clip each device was sent or sent us last. Forgotten when its
+  /// status changes: until then it may have copied something we were not told about.
+  final Map<String, String> _lastClips = {};
+
   /// Devices the user is waiting on after "Check again" or "Resume".
   final Set<String> _checkingIds = {};
 
@@ -757,6 +761,7 @@ class AppState extends ChangeNotifier {
     DateTime sentAt,
   ) {
     _addClip(payload);
+    _lastClips[canonicalDeviceId(sourceDeviceId)] = payload.contentHash;
     final now = _now();
     activity.add(
       _clipActivity(
@@ -969,7 +974,7 @@ class AppState extends ChangeNotifier {
   Future<void> setDevicePaused(String id, bool paused) async {
     await pairedStore.setConnected(id, !paused);
     if (paused) {
-      notifyListeners();
+      _publishStatuses(always: true);
       await _endTransfers(deviceId: id);
       return;
     }
@@ -1139,13 +1144,17 @@ class AppState extends ChangeNotifier {
     _publishStatuses();
   }
 
-  /// Recomputes every device's status and tells listeners when one changed.
-  void _publishStatuses() {
+  /// Recomputes every device's status and tells listeners when one changed, or
+  /// [always].
+  void _publishStatuses({bool always = false}) {
     links.refresh(_now());
     final next = {
       for (final device in pairedStore.devices) device.id: statusOf(device),
     };
-    if (mapEquals(next, _statuses)) return;
+    if (mapEquals(next, _statuses) && !always) return;
+    _lastClips.removeWhere(
+      (id, _) => !next.containsKey(id) || next[id] != _statuses[id],
+    );
     _statuses = next;
     notifyListeners();
   }
@@ -1306,23 +1315,43 @@ class AppState extends ChangeNotifier {
   }
 
   /// Sends [clip] to every device that is not paused. With [automatic] (a copy
-  /// picked up by the clipboard monitor), a device that is simply off is not listed
-  /// as a failure for every copy.
+  /// picked up by the clipboard monitor), only to those that do not have it already:
+  /// Windows reports the same copy again as it is pasted, or as the app it was made
+  /// in quits. And a device that is simply off is not listed as a failure for every
+  /// copy then.
   Future<ClipSendSummary> sendClip(
     ClipPayload clip, {
     bool automatic = false,
   }) async {
-    recordOutgoingClip(clip);
+    if (!automatic || clips.firstOrNull?.contentHash != clip.contentHash) {
+      recordOutgoingClip(clip);
+    }
     if (_syncPaused) return const ClipSendSummary.paused();
 
     final startedAt = _now();
-    final targets = composeSendTargets(
-      peerBrowser.peers,
-      pairedStore.devices,
-      outdatedDeviceIds: outdatedDeviceIds,
-      verifiedOnlineIds: links.reachableIds,
-    );
+    final targets = [
+      for (final peer in composeSendTargets(
+        peerBrowser.peers,
+        pairedStore.devices,
+        outdatedDeviceIds: outdatedDeviceIds,
+        verifiedOnlineIds: links.reachableIds,
+      ))
+        if (!automatic ||
+            _lastClips[canonicalDeviceId(peer.id)] != clip.contentHash)
+          peer,
+    ];
+    final ids = [for (final peer in targets) canonicalDeviceId(peer.id)];
+    for (final id in ids) {
+      _lastClips[id] = clip.contentHash;
+    }
     final summary = await clipSender.broadcast(clip, targets);
+    // Copying the same again tries again where it did not arrive.
+    for (final id in ids) {
+      if (summary.outcomes[id] != ClipDeliveryOutcome.delivered &&
+          _lastClips[id] == clip.contentHash) {
+        _lastClips.remove(id);
+      }
+    }
     final finishedAt = _now();
     var logged = false;
     summary.outcomes.forEach((deviceId, outcome) {

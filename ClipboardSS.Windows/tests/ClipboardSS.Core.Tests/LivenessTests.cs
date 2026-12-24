@@ -224,6 +224,20 @@ public sealed class LivenessTests
     }
 
     [Fact]
+    public async Task ACheckThatIsCancelledWhileItsRequestTimesOutEndsAsCancelled()
+    {
+        using var cancellation = new CancellationTokenSource();
+        Task<byte[]> TimeOut(byte[] bytes, CancellationToken token)
+        {
+            cancellation.Cancel();
+            throw new TimeoutException("Timed out connecting to 10.0.0.9.");
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => LivenessPing.IdentifyAsync("10.0.0.9", TimeOut, cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            LivenessPing.PingAsync("10.0.0.9", Device, Local, Key, TimeOut, cancellationToken: cancellation.Token));
+    }
+
+    [Fact]
     public async Task PongCapturedForEarlierPingDoesNotAnswerANewOne()
     {
         var wire = Wire(Responder());

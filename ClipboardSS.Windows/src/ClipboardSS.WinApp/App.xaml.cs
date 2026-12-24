@@ -51,6 +51,8 @@ public partial class App : System.Windows.Application
             if (!instance.IsCurrent)
             {
                 redirecting = true;
+                // The user started this one, so only it may let the other come to the front.
+                _ = NativeMethods.AllowSetForegroundWindow(instance.ProcessId);
                 await instance.RedirectActivationToAsync(activation);
                 Shutdown();
                 return;
@@ -87,7 +89,7 @@ public partial class App : System.Windows.Application
         try
         {
             ComposeAndStart();
-            await HandleActivationAsync(activation);
+            if (activation is not null) await HandleActivationAsync(activation);
         }
         catch (Exception exception)
         {
@@ -105,6 +107,7 @@ public partial class App : System.Windows.Application
         _tray?.Dispose();
         _screenTextOverlay?.Dispose();
         _hotKeys?.Dispose();
+        _pasteInjector?.Dispose();
         _model?.Dispose();
         _receivedFileNotifications?.Dispose();
         // Dispose off the UI thread (which this method blocks) and give up after 2 s so Quit
@@ -185,7 +188,7 @@ public partial class App : System.Windows.Application
         _mainWindow.ScreenshotRequested += (_, _) => _ = StartScreenshotCaptureAsync();
         _hotKeys.ClipboardPressed += (_, _) =>
         {
-            _ = _pasteInjector.RememberForegroundWindow();
+            _pasteInjector.RememberForegroundWindow();
             _mainWindow.ToggleFromHotKey();
         };
         _hotKeys.ScreenshotPressed += (_, _) => _ = StartScreenshotCaptureAsync();
@@ -194,7 +197,7 @@ public partial class App : System.Windows.Application
         _tray = new TrayController(
             _model,
             _settings,
-            OpenFromTray,
+            _mainWindow.ShowFromTray,
             () => _devicesWindow.ShowFromTray(_mainWindow),
             () => _preferencesWindow.ShowFromTray(_mainWindow),
             () => _ = StartScreenTextSelectionAsync(),
@@ -228,7 +231,6 @@ public partial class App : System.Windows.Application
 
         _model.Start();
         MainWindow = _mainWindow;
-        _ = _pasteInjector.RememberForegroundWindow();
         _mainWindow.Show();
         ShowCorruptStateNotice(
             pairingLost: pairedStore.QuarantinedFilePath is not null
@@ -269,18 +271,11 @@ public partial class App : System.Windows.Application
         args.Handled = true;
     }
 
-    private void OpenFromTray()
-    {
-        _ = _pasteInjector?.RememberForegroundWindow();
-        _mainWindow?.ShowFromTray();
-    }
-
     private void PrimaryInstance_OnActivated(object? sender, AppActivationArguments args) =>
         Dispatcher.InvokeAsync(() => HandleActivationAsync(args));
 
-    private async Task HandleActivationAsync(AppActivationArguments? args)
+    private async Task HandleActivationAsync(AppActivationArguments args)
     {
-        if (args is null) return;
         if (args.Kind == ExtendedActivationKind.ShareTarget &&
             args.Data is ShareTargetActivatedEventArgs shareArgs &&
             _shareCoordinator is not null)
@@ -288,8 +283,8 @@ public partial class App : System.Windows.Application
             await _shareCoordinator.HandleAsync(shareArgs.ShareOperation);
             return;
         }
-        if (_mainWindow is not null && args.Kind != ExtendedActivationKind.Launch)
-            _mainWindow.ShowFromTray();
+        // Also when the app is started again: its window may be hidden in the tray.
+        _mainWindow?.ShowFromTray();
     }
 
     private async Task SynchronizeStartupRegistrationAsync(bool requested)

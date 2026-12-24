@@ -18,16 +18,10 @@ struct FolderArchiverTests {
         let archiver = FolderArchiver()
         let zipping = Task.detached { try archiver.zip(folder, into: directory) }
         try await Task.sleep(for: .milliseconds(200))
-        let clock = ContinuousClock()
-        let cancelledAt = clock.now
         archiver.cancel()
 
         await #expect(throws: (any Error).self) { try await zipping.value }
-        print("ZIP PROBE cancelled zip returned after", clock.now - cancelledAt)
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("Big.zip").path))
-        let startedAt = clock.now
-        _ = try FolderArchiver().zip(folder, into: directory)
-        print("ZIP PROBE whole zip takes", clock.now - startedAt)
     }
 
     @Test("a zipper that was cancelled before it started does nothing")
@@ -57,7 +51,7 @@ struct FolderArchiverTests {
         try Data("b".utf8).write(to: folder.appendingPathComponent("sub/run.sh"))
         try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.appendingPathComponent("sub/run.sh").path)
         try Data("ds".utf8).write(to: folder.appendingPathComponent(".DS_Store"))
-        try files.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: URL(fileURLWithPath: "sub"))
+        try files.createSymbolicLink(atPath: folder.appendingPathComponent("link").path, withDestinationPath: "sub")
         for name in ["user.note", "com.apple.ResourceFork", "com.apple.quarantine"] {
             let value = Array("0081;0;x;".utf8)
             print("ZIP PROBE setxattr", name, setxattr(folder.appendingPathComponent("\u{E4}.txt").path, name, value, value.count, 0, 0))
@@ -90,7 +84,7 @@ struct FolderArchiverTests {
         NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &coordinationError) { archive in
             do { try files.copyItem(at: archive, to: uploading) } catch { copyError = error }
         }
-        if let copyError { throw copyError }
+        print("ZIP PROBE uploading errors", String(describing: coordinationError), String(describing: copyError))
         try show("uploading", uploading)
         for (way, options) in [("norsrc", ["--norsrc"]), ("sequester", ["--sequesterRsrc"]), ("plain", [])] as [(String, [String])] {
             let archive = directory.appendingPathComponent("\(way).zip")

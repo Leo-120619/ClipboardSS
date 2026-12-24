@@ -76,7 +76,10 @@ class ClipSender {
     final keys = <SecretKey>[];
     for (final peer in peers) {
       if (canonicalDeviceId(peer.id) == identity.id) continue;
-      final key = await pairedStore.getKey(peer.id);
+      // One key that cannot be read must not keep the clip from the others.
+      final key = await pairedStore
+          .getKey(peer.id)
+          .catchError((Object _) => null);
       if (key == null) continue;
       targets.add(peer);
       keys.add(key);

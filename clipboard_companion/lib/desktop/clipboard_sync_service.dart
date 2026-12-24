@@ -11,37 +11,42 @@ import 'windows_clipboard.dart';
 /// Watches the Windows clipboard and auto-broadcasts new content to paired
 /// devices; writes incoming clips back to the clipboard.
 ///
-/// Loop prevention mirrors the Mac app (ClipboardMonitor.ignoreCurrentChange
-/// after app-originated writes + ClipStore content-hash dedup): the hash of
-/// whatever this service last wrote to the clipboard (as read back, for
-/// images) is recorded, so the resulting WM_CLIPBOARDUPDATE is ignored, and
-/// content that matches the newest stored clip is never re-broadcast.
+/// Mirrors ClipboardMonitor in the other apps: the hash of whatever this service
+/// wrote to the clipboard (as read back, for images) is recorded, so that the
+/// WM_CLIPBOARDUPDATE this causes is not taken for a copy.
 class ClipboardSyncService {
   ClipboardSyncService({
     required this.clipboard,
     required this.deviceName,
     required this.broadcast,
-    required this.topClipHash,
     this.isPaused = _never,
     this.debounce = const Duration(milliseconds: 300),
+    this._now = DateTime.now,
   });
+
+  /// The same content again within this time is no new copy: many apps put it on
+  /// the clipboard twice, and some tools put back what they find there.
+  static const _sameCopy = Duration(seconds: 2);
 
   final WindowsClipboard clipboard;
   final String Function() deviceName;
   final Future<void> Function(ClipPayload clip) broadcast;
 
-  /// Content hash of the newest stored clip, used for duplicate suppression.
-  final String? Function() topClipHash;
-
   /// While true, clipboard changes are neither read nor sent.
   final bool Function() isPaused;
   final Duration debounce;
+  final DateTime Function() _now;
 
   static bool _never() => false;
 
   StreamSubscription<void>? _subscription;
   Timer? _pending;
-  String? _lastWrittenHash;
+
+  /// What this service wrote, until the change that causes was reported.
+  String? _written;
+
+  /// What was seen on the clipboard last.
+  ({String hash, DateTime at})? _last;
 
   void start() {
     _subscription ??= clipboard.onChanged.listen((_) {
@@ -52,11 +57,15 @@ class ClipboardSyncService {
     });
   }
 
-  /// Reads the clipboard and broadcasts its content unless it is something
-  /// this service wrote or a duplicate of the newest clip.
+  /// Reads the clipboard and broadcasts its content unless it is something this
+  /// service wrote, or still the same copy.
   @visibleForTesting
   Future<void> processClipboardChange() async {
-    if (isPaused()) return;
+    if (isPaused()) {
+      _written = null;
+      _last = null;
+      return;
+    }
     final WindowsClipboardContent? content;
     try {
       content = await clipboard.read();
@@ -64,14 +73,26 @@ class ClipboardSyncService {
       debugPrint('Clipboard read failed: $e');
       return;
     }
-    if (content == null) return;
+    if (content == null) {
+      _written = null;
+      _last = null;
+      return;
+    }
 
     final text = content.text;
     final png = content.pngBytes;
     final hash = text != null
         ? ContentHasher.textHash(text)
         : ContentHasher.imageHash(png!);
-    if (hash == _lastWrittenHash || hash == topClipHash()) return;
+    final last = _last;
+    final isKnown =
+        hash == _written ||
+        (last != null &&
+            last.hash == hash &&
+            _now().difference(last.at).abs() < _sameCopy);
+    _written = null;
+    _last = (hash: hash, at: _now());
+    if (isKnown) return;
 
     final clip = text != null
         ? ClipPayload(
@@ -99,7 +120,7 @@ class ClipboardSyncService {
   Future<void> writeIncoming(ClipPayload payload) async {
     final text = payload.text;
     if (payload.type == ClipType.text && text != null) {
-      _lastWrittenHash = ContentHasher.textHash(text);
+      _written = ContentHasher.textHash(text);
       await clipboard.writeText(text);
       return;
     }
@@ -112,13 +133,13 @@ class ClipboardSyncService {
     } on FormatException {
       return;
     }
-    _lastWrittenHash = ContentHasher.imageHash(bytes);
+    _written = ContentHasher.imageHash(bytes);
     await clipboard.writeImage(bytes);
     // Windows re-encodes images (a received JPEG reads back as PNG), so the
     // change event must be matched against what the clipboard now holds.
     try {
       final png = (await clipboard.read())?.pngBytes;
-      if (png != null) _lastWrittenHash = ContentHasher.imageHash(png);
+      if (png != null) _written = ContentHasher.imageHash(png);
     } catch (e) {
       debugPrint('Clipboard read-back failed: $e');
     }

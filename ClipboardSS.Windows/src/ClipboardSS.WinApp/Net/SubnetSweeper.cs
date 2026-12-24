@@ -9,7 +9,7 @@ namespace ClipboardSS.App.Net;
 
 public sealed class SubnetSweeper(TimeSpan? timeout = null, int concurrency = 32)
 {
-    private readonly TimeSpan _timeout = timeout ?? TimeSpan.FromMilliseconds(500);
+    private readonly TcpPeerTransport _transport = new(timeout ?? TimeSpan.FromMilliseconds(500));
     private readonly int _concurrency = concurrency;
 
     public async Task<IReadOnlyList<Peer>> SweepAsync(CancellationToken cancellationToken = default)
@@ -33,28 +33,18 @@ public sealed class SubnetSweeper(TimeSpan? timeout = null, int concurrency = 32
     }
 
     /// <summary>Pings <paramref name="deviceId"/> at <paramref name="host"/> over <c>POST /v1/ping</c>.</summary>
-    public async Task<PingOutcome> PingHostAsync(
+    public Task<PingOutcome> PingHostAsync(
         string host,
         Guid deviceId,
         Guid localDeviceId,
         byte[] pairKey,
         CancellationToken cancellationToken = default)
     {
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutSource.CancelAfter(_timeout);
-        var transport = new TcpPeerTransport(_timeout);
         var target = new Peer(deviceId, host, host, 51888);
-        try
-        {
-            return await LivenessPing.PingAsync(
-                host, deviceId, localDeviceId, pairKey,
-                (bytes, token) => transport.SendAsync(bytes, target, cancellationToken: token),
-                cancellationToken: timeoutSource.Token);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return PingOutcome.Unverified;
-        }
+        return LivenessPing.PingAsync(
+            host, deviceId, localDeviceId, pairKey,
+            (bytes, token) => _transport.SendAsync(bytes, target, cancellationToken: token),
+            cancellationToken: cancellationToken);
     }
 
     internal static IReadOnlyList<string> HostAddresses(string ownIpv4)
@@ -90,22 +80,10 @@ public sealed class SubnetSweeper(TimeSpan? timeout = null, int concurrency = 32
         catch (NetworkInformationException) { return []; }
     }
 
-    private async Task<Peer?> ProbeAsync(string host, CancellationToken cancellationToken)
+    private Task<Peer?> ProbeAsync(string host, CancellationToken cancellationToken)
     {
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutSource.CancelAfter(_timeout);
-        var transport = new TcpPeerTransport(_timeout);
         var target = new Peer(Guid.Empty, host, host, 51888);
-        try
-        {
-            return await LivenessPing.IdentifyAsync(
-                host,
-                (bytes, token) => transport.SendAsync(bytes, target, cancellationToken: token),
-                timeoutSource.Token);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return null;
-        }
+        return LivenessPing.IdentifyAsync(
+            host, (bytes, token) => _transport.SendAsync(bytes, target, cancellationToken: token), cancellationToken);
     }
 }
