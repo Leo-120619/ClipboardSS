@@ -24,6 +24,19 @@ jobs:
       - name: Run Swift tests
         run: swift test
 
+      # Temporary: shows the Devices page in the log.
+      - name: Print pictures of the Devices page
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pictures"
+          DEVICES_PICTURES="$RUNNER_TEMP/pictures" swift test --filter DevicesViewRenderTests
+          cd "$RUNNER_TEMP/pictures"
+          for picture in *-dark.png devices-light.png activity-light.png compareNumbers-light.png; do
+            echo "PICTURE $picture"
+            base64 -b 3000 -i "$picture"
+            echo "PICTURE END"
+          done
+
       - name: Install XcodeGen
         run: command -v xcodegen >/dev/null || brew install xcodegen
 
