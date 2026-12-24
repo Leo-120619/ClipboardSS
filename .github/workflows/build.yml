@@ -90,62 +90,38 @@ jobs:
       - name: Build and run all tests
         run: dotnet test ClipboardSS.Windows/ClipboardSS.Windows.sln
 
-      # Temporary: uses the screen text overlay and shows it in the log.
-      - name: Print pictures of the screen text overlay
+      # Temporary: uses the app and shows it in the log.
+      - name: Print pictures of the app
         if: ${{ !cancelled() }}
         shell: powershell
-        env:
-          PICTURES: ${{ runner.temp }}\pictures
-        run: |
-          $ErrorActionPreference = 'Continue'
-          New-Item -ItemType Directory -Force $env:PICTURES | Out-Null
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
-          Add-Type -Namespace Win -Name Mouse -MemberDefinition '
-            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-            [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, System.UIntPtr extra);'
-          function Shot($name) {
-            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $shot = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-            $shot.Save("$env:PICTURES\$name.png")
-          }
-          $auto = [System.Windows.Automation.AutomationElement]
-          (New-Object -ComObject Shell.Application).MinimizeAll()
-          Set-Content "$env:RUNNER_TEMP\sample.txt" "Meet at seven o'clock`r`nTable for four people`r`nBring the tickets"
-          $note = Start-Process notepad "$env:RUNNER_TEMP\sample.txt" -PassThru
-          Start-Sleep 4
-          $exe = Get-ChildItem ClipboardSS.Windows/src/ClipboardSS.WinApp/bin -Recurse -Filter ClipboardSS.App.exe | Select-Object -First 1
-          $app = Start-Process $exe.FullName -PassThru
-          Start-Sleep 10
-          $mine = New-Object System.Windows.Automation.PropertyCondition ($auto::ProcessIdProperty), $app.Id
-          $button = $auto::RootElement.FindAll('Descendants', $mine) | Where-Object { $_.Current.Name -eq 'Screen Text' } | Select-Object -First 1
-          $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-          Start-Sleep 6
-          Shot 'Overlay1'
-          $note.Refresh()
-          $rect = $auto::FromHandle($note.MainWindowHandle).Current.BoundingRectangle
-          "NOTEPAD $rect"
-          $x = [int]($rect.X + 20); $y = [int]($rect.Y + 60)
-          $app.Refresh(); $before = $app.TotalProcessorTime
-          [Win.Mouse]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 300
-          [Win.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-          foreach ($i in 1..50) { [Win.Mouse]::SetCursorPos($x + 5 * $i, $y + 2 * $i) | Out-Null; Start-Sleep -Milliseconds 20 }
-          Shot 'Overlay2'
-          [Win.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-          $app.Refresh(); "DRAG $(($app.TotalProcessorTime - $before).TotalMilliseconds) ms of processor time for 50 moves"
-          Start-Sleep 1
-          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-          Start-Sleep 2
-          Shot 'Overlay3'
-          "RUNNING $(-not $app.HasExited)"
-          "CLIPBOARD"; Get-Clipboard; "CLIPBOARD END"
-          if (-not $app.HasExited) { Stop-Process $app }
-          Stop-Process $note
-          Get-ChildItem $env:PICTURES -Filter Overlay*.png | ForEach-Object {
-            "PICTURE $($_.Name)"
-            [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) -split '(.{3000})' | Where-Object { $_ }
-            "PICTURE END"
-          }
+        run: .github/pictures-app.ps1
+
+  # Temporary: builds the Flutter app's native code and shows the Windows app in the log.
+  companion-native:
+    name: Flutter companion (${{ matrix.target }}, temporary)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: windows }
+          - { os: ubuntu-latest, target: apk }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: 3.44.1
+
+      - name: Build
+        working-directory: clipboard_companion
+        run: flutter build ${{ matrix.target }} --debug
+
+      - name: Print pictures of the app
+        if: ${{ matrix.target == 'windows' && !cancelled() }}
+        shell: powershell
+        run: .github/pictures-companion.ps1
 
   companion:
     name: Flutter companion (tests)
