@@ -56,15 +56,22 @@ Server limits:
 |-------|--------------------|---------------------------|-----------------|
 | Header block | 16 KB → `431` | 16 KB → `431` | dart:io `HttpServer` defaults (no 431 of its own) |
 | Body | 20 MB → `413` | 20 MB → `413` | 20 MB, `Content-Length` checked up front and a running cap while reading → `413` |
-| Request deadline | 15 s from accept to a complete request, else the connection is closed | 15 s, same rule | none |
-| Concurrent connections | not capped | 64; excess connections are closed at accept | not capped |
+| Request deadline | 15 s from accept to a complete request, else the connection is closed | 15 s, same rule | 15 s from the headers to the end of the body, else `408`; a connection without a request is closed after 30 s |
+| Concurrent connections | 64; excess connections are closed at accept | 64, same rule | 64, same rule |
+| Requests being received, together | bounded only by the limits above | same | 64 MB; a request beyond that gets `413` |
 
 The 15 s deadline covers only **receiving** the request. Handling time is not limited, so
 `/v1/pair/confirm`, which the target may hold for up to 60 s, still gets its answer, and a
 `/v1/file/finish` that hashes a large file is not cut short.
 
 Clients time out a request after **10 s**, except `/v1/pair/confirm` (**75 s**) and
-`/v1/file/finish` (size-scaled, see [finish timeout](#endpoints)).
+`/v1/file/finish` (size-scaled, see [finish timeout](#endpoints)). They hang up then, follow no
+redirects, and read only so much of an answer: 20 MB on the Mac and Windows, 64 KB in the Flutter
+app (every answer is short JSON).
+
+**Locked keys.** On a Mac the pair keys can be locked until the user authenticates. Until then it
+can open no envelope and answers every envelope endpoint `503 {"status":"locked"}`. This says
+nothing about the pairing; to the caller the device is simply not online.
 
 ## Identity probe
 
@@ -189,7 +196,8 @@ Responder order: undecodable body `400`; `v` check `426`; sender not paired `401
 open failure `401`; replay guard (`400 {"status":"stale"}` / `409 {"status":"replayed"}`,
 the shared guard); then the pong. The responder's local **pause** switch is not checked:
 liveness reports reachability, and a paused device still refuses content with `401`.
-(The `401` body is empty on the Mac and `{"status":"unauthorized"}` on Dart and C#.)
+(The `401` body is empty on the Mac and `{"status":"unauthorized"}` on Dart and C#.) A Mac whose
+[keys are locked](#http-transport-and-request-limits) answers `503 {"status":"locked"}`.
 
 "Paused" means the user paused that device, or paused sync for every device ("Pause sync").
 Either way content is refused with `401`, never accepted and dropped: the sender must not be told
@@ -218,7 +226,12 @@ Outcomes:
   reconnect / file-send errors read "Clock out of sync with <device>." (the same text as a
   stale clip). This answer is unauthenticated, so the device is not online and its host is
   unchanged; a later valid pong clears it.
-- anything else (timeout, `401`, other `400`, `409`, an invalid pong) → no evidence: not
+- `401` → the device no longer has the caller paired (a pause is not checked for pings). Not
+  online, host unchanged. If `GET /v1/id` at the same host also names the pinged device, the
+  caller shows "Needs pairing" in place of "Offline"; otherwise another device may simply have
+  taken over the address. Neither answer is authenticated, so nothing else changes: the pairing
+  and its key are kept, and a later valid pong clears it.
+- anything else (timeout, `503`, other `400`, `409`, an invalid pong) → no evidence: not
   online at that host, host unchanged.
 
 **Liveness rule.** A paired device is online only after a valid pong. Callers try the
@@ -339,7 +352,7 @@ Decrypted inner JSON:
   "text": "...",                       // if type=text
   "imageBase64": "...",                // if type=image
   "imageExtension": "png",             // if type=image
-  "previewText": "...",
+  "previewText": "...",                // at most the first 500 characters of the text
   "contentHash": "<sha256 hex>",
   "sourceDeviceName": "...",
   "sentAt": "2026-11-10T12:00:00Z"     // see Freshness and replay protection
@@ -355,7 +368,10 @@ Responses:
 - `400 {"status":"stale"}` · `409 {"status":"replayed"}`.
 - `400`: anything else, **including an AEAD failure** on this endpoint, and (Flutter) an
   invalid image payload.
-- `413`: body over 20 MB, which bounds inline images.
+- `413`: body over 20 MB. Base64 inside an encrypted envelope that is base64 again makes that
+  about 11 MB of image, or 15 MB of text. A sender does not even try to send more: it says
+  "The clip is too large. Send it as a file instead."
+- `503 {"status":"locked"}`: a Mac whose [keys are locked](#http-transport-and-request-limits).
 
 ## File Transfer Protocol
 
@@ -471,10 +487,11 @@ All on port `51888`. Response bodies are JSON `{"status": "..."}` unless noted.
    - `401`: unpaired, paused or AEAD failure.
    - `404 {"status":"unknown"}`: unknown transferId, **or a session owned by a different
      device** (the envelope's `sourceDeviceId` must equal the offer's).
+   - `410 {"status":"cancelled"}`: the transfer was cancelled, on either side.
    - Dart only, which hashes without holding a lock: `409 {"status":"finishing"}` for a second
-     finish of the same transfer, and `410 {"status":"cancelled"}` for a finish whose session
-     was cancelled mid-hash. Swift and C# hash under the transfer lock, so a second finish
-     finds the transfer gone (`404`).
+     finish of the same transfer, and the `410` above also for a finish whose session was
+     cancelled mid-hash. Swift and C# hash under the transfer lock, so a second finish finds the
+     transfer gone (`404`).
 
    **Finish timeout.** The receiver answers only after hashing the whole file, so senders wait
    `min(600, max(30, ceil(fileSize / 20 MiB)))` seconds for this one request (4 GiB → 205 s).
@@ -486,12 +503,16 @@ All on port `51888`. Response bodies are JSON `{"status": "..."}` unless noted.
    `{"transferId": "...", "sentAt": "..."}`. Idempotent `200 {"status":"cancelled"}`,
    including for an unknown transferId. Also `400 stale` / `409 replayed`; `401` from a
    paused device; `404 {"status":"unknown"}` when the session belongs to a different device
-   (the session is left intact). For an unpaired sender or an AEAD failure, **Windows answers
-   `401`** while Swift and Dart answer `200`; cancel is best-effort and senders ignore the
-   reply. Cancelled ids are remembered for **600 s** (chunks for them get `410`), then pruned.
+   (the session is left intact). For an unpaired sender or an AEAD failure, Swift and Windows
+   answer `401` while Dart answers `200`; cancel is best-effort and senders ignore the reply.
+   Cancelled ids are remembered for **600 s** (chunks and a finish for them get `410`), then
+   pruned.
 
-On the file endpoints Windows answers the envelope-level `401` (and an undecodable body's
-`400`) as plain text; Swift and Dart use JSON (`{"status":"unpaired"}`, `{"status":"paused"}`).
+The receiving user can cancel too: the session ends there, and the sender learns it from the
+`410` to its next request.
+
+The envelope-level `401` says why: `{"status":"unpaired"}` or `{"status":"paused"}`. Windows
+answers an AEAD failure (`401`) and an undecodable body (`400`) in plain text.
 
 ### Semantics
 
@@ -589,5 +610,5 @@ ClipboardSS assumes a home or office LAN. It is not designed to run over the int
   ping. They cannot route clips or files there or mark a device online.
 - Anyone who sees an `X-Transfer-Id` can post junk chunks. They are rejected without
   harming the session, but each costs the receiver an AEAD check.
-- Connection floods: Windows closes connections beyond 64; the Mac and Flutter servers have
-  no connection cap, and Flutter has no request deadline.
+- Connection floods: every server closes connections beyond 64 and drops a request that takes
+  longer than 15 s to arrive, so one host can keep the others out but not exhaust the device.
