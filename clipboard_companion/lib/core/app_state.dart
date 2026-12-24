@@ -1203,10 +1203,11 @@ class AppState extends ChangeNotifier {
   /// that address at once: its address may have changed since the one we stored.
   void _noteAuthenticatedContact(String deviceId, String remoteHost) {
     final canonical = canonicalDeviceId(deviceId);
+    final now = _now();
+    // First: right after pairing it may be faster than our own list of devices.
+    links.noteContact(canonical, remoteHost, now);
     final device = pairedDevice(canonical);
     if (device == null) return;
-    final now = _now();
-    links.noteContact(canonical, remoteHost, now);
     activity.noteSeen(canonical, now);
     _publishStatuses();
 

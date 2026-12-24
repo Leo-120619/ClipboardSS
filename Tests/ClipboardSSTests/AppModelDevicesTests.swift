@@ -318,6 +318,18 @@ struct AppModelDevicesTests {
 
     // MARK: - Files
 
+    @Test("a device that checks in while its pairing is still being saved is not overlooked")
+    func contactWhilePairing() async throws {
+        let key = SymmetricKey(size: .bits256)
+        try await phone.model.addPairedDevice(mac.id, name: "Mac", host: "10.0.0.1", key: key)
+        // The phone was faster: it has pinged the Mac, and does not do so again at once.
+        mac.model.noteAuthenticatedContact(from: phone.id, remoteHost: "10.0.0.2")
+        lan.switchedOff = ["10.0.0.1"]
+        try await mac.model.addPairedDevice(phone.id, name: "Phone", host: "10.0.0.2", key: key)
+        await mac.model.checkDevice(phone.id)
+        #expect(mac.device?.status == .connected)
+    }
+
     @Test("a file is listed at once and followed from start to finish on both sides")
     func fileIsFollowed() async throws {
         try await pair()

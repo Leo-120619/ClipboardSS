@@ -63,6 +63,19 @@ public sealed class DeviceManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task ADeviceThatChecksInWhileItsPairingIsStillBeingSavedIsNotOverlooked()
+    {
+        var key = Enumerable.Repeat((byte)5, 32).ToArray();
+        _phone.Store.AddDevice(new PairedDevice(_pc.Identity.Id, "PC", _pc.Host), key);
+        // The phone was faster: it has pinged the PC, and does not do so again at once.
+        _pc.Manager.NoteContact(_phone.Identity.Id, _phone.Host);
+        _lan.SwitchedOff.Add(_pc.Host);
+        _pc.Store.AddDevice(new PairedDevice(_phone.Identity.Id, "Phone", _phone.Host), key);
+        await _pc.Manager.NotePairedAsync(_phone.Identity.Id);
+        Assert.Equal(DeviceStatus.Connected, PhoneOnPc.Status);
+    }
+
+    [Fact]
     public async Task ADeviceThatIsSwitchedOffGoesOfflineAfterTwoMissedChecks()
     {
         await PairAsync();

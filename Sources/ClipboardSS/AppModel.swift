@@ -458,9 +458,10 @@ final class AppModel: ObservableObject {
     /// `remoteHost`. If we cannot reach it right now, ping it back at once: its address may have
     /// changed since the one we stored.
     func noteAuthenticatedContact(from deviceId: UUID, remoteHost: String) {
-        guard let device = pairedDevice(deviceId) else { return }
         let now = clock()
+        // First: right after pairing it may be faster than our own list of devices.
         links.noteContact(from: deviceId, remoteHost: remoteHost, now: now)
+        guard let device = pairedDevice(deviceId) else { return }
         activity.noteSeen(deviceId, at: now)
         publishDevices()
 

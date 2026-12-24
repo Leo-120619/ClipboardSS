@@ -79,6 +79,26 @@ void main() {
   );
 
   test(
+    'a device that checks in while its pairing is still being saved is not overlooked',
+    () async {
+      final key = SecretKey(List.filled(32, 5));
+      await pc.pairedStore.addDevice(
+        PairedDevice(id: phone.identity.id, name: 'Phone', host: phoneHost),
+        key,
+      );
+      // The PC was faster: it has pinged the phone, and does not do so again at once.
+      phone.clipServer!.onAuthenticatedContact!(pc.identity.id, pcHost);
+      lan.detach(phoneHost);
+      await phone.pairedStore.addDevice(
+        PairedDevice(id: pc.identity.id, name: 'PC', host: pcHost),
+        key,
+      );
+      await lan.from(phoneHost, () => phone.checkDevice(pc.identity.id));
+      expect(statusOnPhone(), DeviceStatus.connected);
+    },
+  );
+
+  test(
     'a device that is switched off goes offline after two missed checks',
     () async {
       await pair();

@@ -350,14 +350,15 @@ public sealed class DeviceManager : IDisposable
     /// </summary>
     public void NoteContact(Guid deviceId, string remoteHost)
     {
+        var now = _clock();
+        // First: right after pairing it may be faster than our own list of devices.
+        lock (_gate) _links.NoteContact(deviceId, remoteHost, now);
         if (Find(deviceId) is not { } device) return;
         var probe = false;
         int epoch, check = 0;
         string? recentHost = null;
         lock (_gate)
         {
-            var now = _clock();
-            _links.NoteContact(deviceId, remoteHost, now);
             _activity.NoteSeen(deviceId, now);
             epoch = _epoch;
             if (!_paused && !_links.IsReachable(deviceId) && _probing.Add(deviceId))
