@@ -24,21 +24,6 @@ jobs:
       - name: Run Swift tests
         run: swift test
 
-      # Temporary: shows the Devices page and the photo editor in the log.
-      - name: Print pictures of the Devices page
-        if: ${{ !cancelled() }}
-        run: |
-          export DEVICES_PICTURES="$RUNNER_TEMP/pictures"
-          mkdir -p "$DEVICES_PICTURES"
-          swift test --filter 'DevicesViewRenderTests'
-          cd "$DEVICES_PICTURES"
-          ls
-          for picture in devices-*.png mainWindow-*.png; do
-            echo "PICTURE $picture"
-            base64 -b 3000 -i "$picture"
-            echo "PICTURE END"
-          done
-
       - name: Install XcodeGen
         run: command -v xcodegen >/dev/null || brew install xcodegen
 
@@ -84,49 +69,6 @@ jobs:
       # The Core tests again: some of what they cover only exists on Windows.
       - name: Build and run all tests
         run: dotnet test ClipboardSS.Windows/ClipboardSS.Windows.sln
-
-      # Temporary: uses the app and shows it in the log.
-      - name: Print pictures of the app
-        if: ${{ !cancelled() }}
-        shell: powershell
-        run: .github/pictures-app.ps1
-
-  # Temporary: builds the Flutter app's native code and shows the Windows app in the log.
-  companion-native:
-    name: Flutter companion (${{ matrix.target }}, temporary)
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-latest, target: windows }
-          - { os: ubuntu-latest, target: apk }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # The Flutter action needs unzip, which the Windows runner lacks. Gradle does not know its newest Java.
-      - name: Get Flutter
-        shell: bash
-        run: |
-          git clone --quiet --depth 1 --branch 3.44.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$RUNNER_TEMP/flutter/bin"; else echo "$RUNNER_TEMP/flutter/bin"; fi >> "$GITHUB_PATH"
-          echo "JAVA_HOME=${JAVA_HOME_21_X64:-$JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
-
-      - name: Build
-        working-directory: clipboard_companion
-        run: |
-          flutter --version
-          flutter build ${{ matrix.target }} --debug
-
-      - name: Print pictures of the app
-        if: ${{ matrix.target == 'windows' && !cancelled() }}
-        shell: powershell
-        run: .github/pictures-companion.ps1
-
-      - name: Test
-        if: ${{ matrix.target == 'windows' && !cancelled() }}
-        working-directory: clipboard_companion
-        run: flutter test
 
   companion:
     name: Flutter companion (tests)
