@@ -79,8 +79,9 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Build and run app tests
-        run: dotnet test ClipboardSS.Windows/tests/ClipboardSS.App.Tests
+      # The Core tests again: some of what they cover only exists on Windows.
+      - name: Build and run all tests
+        run: dotnet test ClipboardSS.Windows/ClipboardSS.Windows.sln
 
   companion:
     name: Flutter companion (tests)
