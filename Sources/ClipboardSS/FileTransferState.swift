@@ -17,9 +17,27 @@ struct PendingSend: Identifiable, Equatable {
 final class CancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var handler: (@Sendable () -> Void)?
 
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let handler = self.handler
+        self.handler = nil
+        lock.unlock()
+        handler?()
+    }
+
+    /// Calls `handler` when cancelled, at once if that has happened already. For work that cannot poll.
+    func onCancel(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let isCancelled = cancelled
+        if !isCancelled { self.handler = handler }
+        lock.unlock()
+        if isCancelled { handler() }
+    }
 }
 
 /// Mutable bridge for receiver events. The `FileReceiver` is created before the

@@ -118,9 +118,9 @@ final class AppModel: ObservableObject {
     /// Receive-folder preference and folder picker; replaced in tests.
     var receiveModeProvider: () -> ReceiveSettings.Mode = { ReceiveSettings.mode }
     var chooseReceiveDirectory: () -> URL? = { ReceiveSettings.chooseDirectory() }
-    /// True while a receive prompt is on screen. Its modal loop keeps delivering events,
-    /// so files finishing meanwhile wait in `receivesAwaitingPrompt` for its answer.
-    private var isShowingReceivePrompt = false
+    /// True from the moment the user has to be asked for a folder until they answered. The files in
+    /// `receivesAwaitingPrompt` wait for that answer.
+    private var isAskingForFolder = false
     private var receivesAwaitingPrompt: [(transferId: String, url: URL)] = []
     /// Files being sent or waiting for it, by the id they have in `activity`.
     private var sendTokens: [String: CancellationToken] = [:]
@@ -144,9 +144,6 @@ final class AppModel: ObservableObject {
     /// Outbox drops whose files sit in a send queue, by share key. A drop leaves the outbox
     /// once its last file is handed to `FileSender`.
     private var sharesInFlight: [String: ShareInFlight] = [:]
-    /// Drops the user sent to a device that could not take them: they go only to that
-    /// device, once it is back, and are never auto-sent elsewhere.
-    private var shareTargetHolds: [String: UUID] = [:]
     private var hasCompletedLivenessPass = false
     nonisolated static let shareMaxAge: TimeInterval = 24 * 60 * 60
     nonisolated static let shareQueuedMessage =
@@ -433,18 +430,18 @@ final class AppModel: ObservableObject {
         let id = device.id
         let ping = pingDevice
         let check = links.beginCheck()
-        let known = await Self.check(
+        var report = await Self.check(
             device,
             mdnsPeers: peerBrowser.peers,
             recentHost: links.recentHosts(now: clock())[id],
             findAddress: findAddress,
             ping: ping
         )
-        var report = known.report
         // Without its key no device can prove itself, so there is nothing to look for.
         if report.verifiedHosts[id] == nil, !devicesAreLocked {
             let claimed = await sweepSubnet().filter { $0.id == id }
-            report.merge(await Self.verify(device, hosts: claimed.map(\.host).filter { !known.tried.contains($0) }, ping: ping))
+            // Also at an address tried before: it has just answered there, so only that ping was lost.
+            report.merge(await Self.verify(device, hosts: claimed.map(\.host), ping: ping))
             // A v1 peer cannot answer a ping; its advertised version is the only signal.
             if report.verifiedHosts[id] == nil, claimed.contains(where: \.needsUpdate) {
                 report.upgradeRequired.insert(id)
@@ -600,6 +597,9 @@ final class AppModel: ObservableObject {
         await endTransfers(with: id)
         do {
             try await pairingCoordinator.pairedStore.removeDevice(id: id)
+            // Shares the user picked it for go with it; they were not meant for any other device.
+            pendingShares.filter { $0.deviceId == id }.forEach(ShareInbox.remove)
+            pendingShares.removeAll { $0.deviceId == id }
         } catch {
             lastError = error.localizedDescription
         }
@@ -909,23 +909,21 @@ final class AppModel: ObservableObject {
     }
 
     /// Pings a device at every address it is known by, then at the one behind its Bonjour listing.
-    /// Also returns the addresses that were tried.
     nonisolated static func check(
         _ device: PairedDevice,
         mdnsPeers: [Peer],
         recentHost: String?,
         findAddress: @Sendable (Peer) async -> String?,
         ping: @Sendable (PairedDevice, String) async -> PingOutcome
-    ) async -> (report: LivenessReport, tried: [String]) {
-        var tried = candidateHosts(for: device, mdnsPeers: mdnsPeers, recentHost: recentHost)
-        var report = await verify(device, hosts: tried, ping: ping)
+    ) async -> LivenessReport {
+        let hosts = candidateHosts(for: device, mdnsPeers: mdnsPeers, recentHost: recentHost)
+        var report = await verify(device, hosts: hosts, ping: ping)
         if report.verifiedHosts.isEmpty,
            let listing = mdnsPeers.first(where: { $0.id == device.id && $0.isUnresolved }),
-           let address = await findAddress(listing), !tried.contains(address) {
-            tried.append(address)
+           let address = await findAddress(listing), !hosts.contains(address) {
             report.merge(await verify(device, hosts: [address], ping: ping))
         }
-        return (report, tried)
+        return report
     }
 
     /// Resolves which paired devices are reachable right now, and where. mDNS and the
@@ -943,7 +941,7 @@ final class AppModel: ObservableObject {
             for device in devices {
                 let recentHost = recentHosts[device.id]
                 group.addTask {
-                    await check(device, mdnsPeers: mdnsPeers, recentHost: recentHost, findAddress: findAddress, ping: ping).report
+                    await check(device, mdnsPeers: mdnsPeers, recentHost: recentHost, findAddress: findAddress, ping: ping)
                 }
             }
             var report = LivenessReport()
@@ -1021,13 +1019,11 @@ final class AppModel: ObservableObject {
         let shareKey: String?
     }
 
-    /// An outbox drop with files queued: how many are not yet handed off, and whether the
-    /// user picked the device.
+    /// An outbox drop with files queued, and how many of them are not yet handed off.
     private struct ShareInFlight {
         /// The drop as its manifest now reads: only the files still waiting in the queue.
         var drop: ShareInbox.PendingDrop
         var remaining: Int
-        let pickedByUser: Bool
     }
 
     /// Lists a file at once, because finding the device and reading the file take a while, and
@@ -1119,13 +1115,17 @@ final class AppModel: ObservableObject {
             let folder = url
             let staging = shareStagingDirectory.appendingPathComponent(job.id, isDirectory: true)
             stagingBySend[job.id] = staging
-            guard let archive = await Task.detached(operation: { try? FolderArchiver.zip(folder, into: staging) }).value else {
+            let archiver = FolderArchiver()
+            token.onCancel { archiver.cancel() }
+            let archive = await Task.detached { try? archiver.zip(folder, into: staging) }.value
+            if let archive {
+                let size = Self.fileSize(archive)
+                if activity.update(job.id, { $0.byteCount = size }) { publishDevices() }
+                url = archive
+            } else if !token.isCancelled {
                 failSend(job.id, to: device.name, reason: "The folder could not be read.")
                 return
             }
-            let size = Self.fileSize(archive)
-            if activity.update(job.id, { $0.byteCount = size }) { publishDevices() }
-            url = archive
         }
         guard !token.isCancelled else {
             endSend(job.id, .cancelled)
@@ -1205,12 +1205,12 @@ final class AppModel: ObservableObject {
             activity.withdraw(job.id)
         }
 
-        let remaining = jobs.map(\.url)
-        let drop = remaining.count == inFlight.drop.fileURLs.count
-            ? inFlight.drop
-            : ShareInbox.retain(remaining, in: inFlight.drop)
+        var drop = inFlight.drop
+        if jobs.count != drop.fileURLs.count {
+            drop.fileURLs = jobs.map(\.url)
+            ShareInbox.save(drop)
+        }
         pendingShares.append(drop)
-        if inFlight.pickedByUser { shareTargetHolds[key] = deviceId }
         publishDevices()
     }
 
@@ -1228,7 +1228,8 @@ final class AppModel: ObservableObject {
         guard var inFlight = sharesInFlight[key] else { return }
         let unsent = inFlight.drop.fileURLs.filter { $0 != url }
         guard !unsent.isEmpty, unsent.count != inFlight.drop.fileURLs.count else { return }
-        inFlight.drop = ShareInbox.retain(unsent, in: inFlight.drop)
+        inFlight.drop.fileURLs = unsent
+        ShareInbox.save(inFlight.drop)
         sharesInFlight[key] = inFlight
     }
 
@@ -1302,12 +1303,13 @@ final class AppModel: ObservableObject {
         guard let pending = pendingSend else { return }
         if pending.isShare {
             let shown = Set(pending.shareDrops)
-            if !sendPendingShares(to: deviceId, only: shown, pickedByUser: true) {
-                // Keep the drops for the device the user chose; never auto-send them elsewhere.
-                for drop in pendingShares where shown.contains(Self.shareKey(drop)) {
-                    shareTargetHolds[Self.shareKey(drop)] = deviceId
-                }
+            // Noted in the drops first: if the device cannot take them now they wait for it, even through a
+            // restart, and never go to another one.
+            for index in pendingShares.indices where shown.contains(Self.shareKey(pendingShares[index])) {
+                pendingShares[index].deviceId = deviceId
+                ShareInbox.save(pendingShares[index])
             }
+            sendPendingShares(to: deviceId, only: shown)
         } else {
             sendFiles(pending.files, to: deviceId)
         }
@@ -1322,7 +1324,6 @@ final class AppModel: ObservableObject {
             let discarded = pendingShares.filter { shown.contains(Self.shareKey($0)) }
             discarded.forEach(ShareInbox.remove)
             pendingShares.removeAll { shown.contains(Self.shareKey($0)) }
-            shown.forEach { shareTargetHolds[$0] = nil }
         }
         pendingSend = nil
     }
@@ -1348,8 +1349,8 @@ final class AppModel: ObservableObject {
     }
 
     /// Sends queued shares when exactly one reachable, up-to-date device exists, asks which
-    /// device when several do, and otherwise leaves them queued. Drops held for a device the
-    /// user picked go only to that device.
+    /// device when several do, and otherwise leaves them queued. Drops the user picked a device
+    /// for go only to that device.
     func processPendingShares(now: Date = Date(), reportUnreachable: Bool = false) {
         discardExpiredShares(now: now)
         guard !pendingShares.isEmpty, pendingSend == nil else { return }
@@ -1358,14 +1359,13 @@ final class AppModel: ObservableObject {
         let targets = reachable.filter { !deviceNeedsUpdate($0.id) }
         let targetIds = Set(targets.map(\.id))
 
-        let ready = Dictionary(grouping: shareTargetHolds.filter { targetIds.contains($0.value) }, by: \.value)
-        for (deviceId, holds) in ready {
-            sendPendingShares(to: deviceId, only: Set(holds.map(\.key)), pickedByUser: true)
+        for deviceId in Set(pendingShares.compactMap(\.deviceId)).intersection(targetIds) {
+            sendPendingShares(to: deviceId, only: Set(pendingShares.filter { $0.deviceId == deviceId }.map(Self.shareKey)))
         }
-        let free = pendingShares.filter { shareTargetHolds[Self.shareKey($0)] == nil }
+        let free = pendingShares.filter { $0.deviceId == nil }
         guard !free.isEmpty else {
-            if reportUnreachable, let held = shareTargetHolds.values.first {
-                lastError = unreachableMessage(for: held)
+            if reportUnreachable, let picked = pendingShares.first?.deviceId {
+                lastError = unreachableMessage(for: picked)
                 onAttentionNeeded?()
             }
             return
@@ -1407,31 +1407,25 @@ final class AppModel: ObservableObject {
         expired.forEach(ShareInbox.remove)
         let expiredDirs = Set(expired.map(Self.shareKey))
         pendingShares.removeAll { expiredDirs.contains(Self.shareKey($0)) }
-        expiredDirs.forEach { shareTargetHolds[$0] = nil }
     }
 
-    /// Queues shares (all, or only the drops in `only`) on the device's send queue; each file
-    /// is staged when its turn comes, and each outbox drop is removed only after its last
-    /// file is handed to `FileSender`. An unreachable or outdated device leaves the queue
-    /// untouched and returns false.
-    @discardableResult
-    private func sendPendingShares(to deviceId: UUID, only: Set<String>? = nil, pickedByUser: Bool = false) -> Bool {
+    /// Queues the shares in `keys` on the device's send queue; each file is staged when its turn
+    /// comes, and each outbox drop is removed only after its last file is handed to `FileSender`.
+    /// They stay where they are while the device is unreachable or outdated.
+    private func sendPendingShares(to deviceId: UUID, only keys: Set<String>) {
         guard let device = pairedDevice(deviceId), resolvePeer(for: deviceId) != nil, !deviceNeedsUpdate(deviceId) else {
             lastError = unreachableMessage(for: deviceId)
-            return false
+            return
         }
-        let selected: (ShareInbox.PendingDrop) -> Bool = { only?.contains(Self.shareKey($0)) ?? true }
-        let shares = pendingShares.filter(selected)
-        pendingShares.removeAll(where: selected)
+        let shares = pendingShares.filter { keys.contains(Self.shareKey($0)) }
+        pendingShares.removeAll { keys.contains(Self.shareKey($0)) }
         for share in shares {
             let key = Self.shareKey(share)
-            shareTargetHolds[key] = nil
-            sharesInFlight[key] = ShareInFlight(drop: share, remaining: share.fileURLs.count, pickedByUser: pickedByUser)
+            sharesInFlight[key] = ShareInFlight(drop: share, remaining: share.fileURLs.count)
             for source in share.fileURLs {
                 enqueueFileSend(url: source, to: device, shareKey: key)
             }
         }
-        return true
     }
 
     /// Moves (or copies) a shared file into its own `ShareStaging/<uuid>/` folder.
@@ -1494,45 +1488,59 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    /// Applies the receive-folder preference to a finished file, then notifies.
-    /// Works by transfer id: prompts run a modal loop during which `activity` can change.
+    /// Applies the receive-folder preference to a finished file, then notifies. If the user has to be
+    /// asked for the folder first, the file waits for the answer, with all that finish meanwhile.
     private func postProcessReceivedFile(_ transferId: String, at url: URL) {
-        guard !isShowingReceivePrompt else {
-            receivesAwaitingPrompt.append((transferId, url))
-            return
-        }
-        var savedURL = url
-        switch receiveModeProvider() {
-        case .unset:
-            isShowingReceivePrompt = true
-            askForReceivePreference()
-            isShowingReceivePrompt = false
-        case .askEveryTime:
-            var decision = receiveBatch.decision(now: Date())
-            if decision == nil {
-                isShowingReceivePrompt = true
-                let answer: ReceiveBatchDestination.Decision =
-                    chooseReceiveDirectory().map { .folder($0) } ?? .declined
-                // Timed from when the picker closes, not from when it opened.
-                receiveBatch.record(answer, now: Date())
-                isShowingReceivePrompt = false
-                decision = answer
+        if !isAskingForFolder {
+            // The files of one share get one answer.
+            let known: ReceiveBatchDestination.Decision? = receiveModeProvider() == .defaultFolder
+                ? .declined
+                : receiveBatch.decision(now: Date())
+            if let known {
+                finishReceive(transferId, at: url, known)
+                return
             }
-            if case let .folder(folder) = decision {
-                savedURL = moveReceivedFile(transferId, from: url, to: folder)
-            }
-        case .defaultFolder:
-            break
+            isAskingForFolder = true
+            Self.showDialog { [weak self] in self?.askForFolder() }
         }
-        onReceivedFileCompleted?(savedURL)
-
-        // Files that finished while the prompt was up reuse its answer.
-        let waiting = receivesAwaitingPrompt
-        receivesAwaitingPrompt = []
-        for file in waiting { postProcessReceivedFile(file.transferId, at: file.url) }
+        receivesAwaitingPrompt.append((transferId, url))
     }
 
-    private func askForReceivePreference() {
+    private func finishReceive(_ transferId: String, at url: URL, _ decision: ReceiveBatchDestination.Decision) {
+        switch decision {
+        case let .folder(folder): onReceivedFileCompleted?(moveReceivedFile(transferId, from: url, to: folder))
+        case .declined: onReceivedFileCompleted?(url)
+        }
+    }
+
+    /// Asks where the waiting files go, and puts them there.
+    private func askForFolder() {
+        let answer: ReceiveBatchDestination.Decision = switch receiveModeProvider() {
+        case .unset: askForReceivePreference()
+        case .askEveryTime: chooseFolder()
+        case .defaultFolder: .declined
+        }
+        // Timed from when the dialog closes, not from when it opened.
+        receiveBatch.record(answer, now: Date())
+        isAskingForFolder = false
+        let waiting = receivesAwaitingPrompt
+        receivesAwaitingPrompt = []
+        for file in waiting { finishReceive(file.transferId, at: file.url, answer) }
+    }
+
+    private func chooseFolder() -> ReceiveBatchDestination.Decision {
+        chooseReceiveDirectory().map { .folder($0) } ?? .declined
+    }
+
+    /// Runs `dialog`, which returns only when the user has answered, from the run loop, and not on top of
+    /// another dialog. A job of the main queue, such as a task on the main actor, must not do that: until
+    /// it returns no other job runs, so nothing could be copied, received or paired meanwhile.
+    private static func showDialog(_ dialog: @escaping @MainActor @Sendable () -> Void) {
+        RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { dialog() } }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    private func askForReceivePreference() -> ReceiveBatchDestination.Decision {
         let alert = NSAlert()
         alert.messageText = "Where should received files be saved?"
         alert.informativeText = "They are currently saved to \(ReceiveSettings.resolvedDirectory().path)."
@@ -1541,12 +1549,18 @@ final class AppModel: ObservableObject {
         alert.addButton(withTitle: "Ask every time")
         switch alert.runModal() {
         case .alertSecondButtonReturn:
-            if let folder = chooseReceiveDirectory() {
+            let answer = chooseFolder()
+            if case let .folder(folder) = answer {
                 ReceiveSettings.path = folder.path
                 ReceiveSettings.mode = .defaultFolder
             }
-        case .alertThirdButtonReturn: ReceiveSettings.mode = .askEveryTime
-        default: ReceiveSettings.mode = .defaultFolder
+            return answer
+        case .alertThirdButtonReturn:
+            ReceiveSettings.mode = .askEveryTime
+            return chooseFolder()
+        default:
+            ReceiveSettings.mode = .defaultFolder
+            return .declined
         }
     }
 

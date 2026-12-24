@@ -168,6 +168,40 @@ void main() {
   });
 
   test(
+    'a clip that the next one overtook is listed, but does not replace it on the clipboard',
+    () async {
+      await pair();
+      final onClipboard = <String?>[];
+      pc.onClipReceived = (clip) => onClipboard.add(clip.text);
+      final key = (await phone.pairedStore.getKey(pc.identity.id))!;
+      Future<void> send(String text, {required Duration after}) async {
+        final response = await postSealed(
+          lan,
+          pcHost,
+          '/v1/clip',
+          clip(text).toJson(),
+          purpose: EnvelopePurpose.clip,
+          peerId: phone.identity.id,
+          recipientId: pc.identity.id,
+          key: key,
+          sourceHost: phoneHost,
+          sentAt: now.add(after),
+        );
+        expect(response.statusCode, 200);
+      }
+
+      await send('copied second', after: const Duration(seconds: 2));
+      await send('copied first', after: Duration.zero);
+      expect(onClipboard, ['copied second']);
+      expect(pc.clips.map((c) => c.text), ['copied first', 'copied second']);
+
+      // The phone's clock was set back: that is no delay on the way.
+      await send('after the change', after: const Duration(minutes: -1));
+      expect(onClipboard.last, 'after the change');
+    },
+  );
+
+  test(
     'a device that is off is a failure when sending by hand, not for every copy',
     () async {
       await pair();
@@ -251,6 +285,33 @@ void main() {
       ]);
     },
   );
+
+  test('one lost check does not fail the files that are being sent', () async {
+    await pair();
+    final answer = pc.clipServer.buildHandler();
+    var checks = 0;
+    lan.from(
+      pcHost,
+      () => lan.attach(pcHost, (request) async {
+        if (request.url.path == 'v1/ping' && ++checks == 1) {
+          throw const SocketException('Timed out');
+        }
+        return answer(request);
+      }),
+    );
+    phone.sweepSubnet = (_) async => [
+      Peer(id: pc.identity.id, name: 'PC', host: pcHost, port: 51888),
+    ];
+    final folder = makeTempDir('send').path;
+    final result = await lan.from(
+      phoneHost,
+      () => phone.sendFilesTo([
+        for (final name in ['a.txt', 'b.txt'])
+          File('$folder/$name')..writeAsStringSync(name),
+      ], pc.identity.id),
+    );
+    expect((result.sent, result.reason), (2, null));
+  });
 
   test('a file that cannot be sent says why in plain words', () async {
     await pair();

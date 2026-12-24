@@ -383,7 +383,7 @@ public sealed class LivenessTests
         public Dictionary<Guid, byte[]> Keys { get; } = [];
         public byte[]? GetPairKey(Guid deviceId) => Keys.GetValueOrDefault(deviceId);
         public bool IsConnected(Guid deviceId) => false; // a paused peer still answers liveness
-        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId) => throw new InvalidOperationException("not expected");
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId, DateTimeOffset sentAt) => throw new InvalidOperationException("not expected");
         public Task<PairStartResponse> HandlePairStartAsync(PairStartRequest request, string remoteHost, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("not expected");
         public Task<PairConfirmOutcome> HandlePairConfirmAsync(PairConfirmRequest request, CancellationToken cancellationToken) =>

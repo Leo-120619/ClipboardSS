@@ -463,7 +463,7 @@ public sealed class PairingCoordinatorTests : IDisposable
     private sealed class CoordinatorBackend(PairingCoordinator coordinator) : IClipServerBackend
     {
         public byte[]? GetPairKey(Guid deviceId) => null;
-        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId) => throw new InvalidOperationException();
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId, DateTimeOffset sentAt) => throw new InvalidOperationException();
         public Task<PairStartResponse> HandlePairStartAsync(PairStartRequest request, string remoteHost, CancellationToken cancellationToken) =>
             coordinator.HandlePairStartAsync(request, remoteHost, cancellationToken);
         public Task<PairRevealOutcome> HandlePairRevealAsync(PairRevealRequest request, CancellationToken cancellationToken) =>

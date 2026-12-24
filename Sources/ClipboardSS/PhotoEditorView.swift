@@ -103,6 +103,38 @@ struct PhotoEditorView: View {
         var isFlippedVertical = false
         var cropRectNormalized = CGRect(x: 0, y: 0, width: 1, height: 1)
         var paths: [DrawingPath] = []
+
+        /// Turns the picture by 90°, and the crop with it, so that it keeps the same part.
+        mutating func turn(clockwise: Bool) {
+            rotation = Self.wrapped(rotation + (clockwise ? .pi / 2 : -.pi / 2))
+            let crop = cropRectNormalized
+            cropRectNormalized = CGRect(
+                x: clockwise ? 1 - crop.maxY : crop.minY,
+                y: clockwise ? crop.minX : 1 - crop.maxX,
+                width: crop.height,
+                height: crop.width
+            )
+        }
+
+        /// Mirrors the picture as it is seen, and the crop with it. The image itself is flipped before
+        /// it is turned, so both angles change sides.
+        mutating func flip(horizontally: Bool) {
+            if horizontally {
+                isFlippedHorizontal.toggle()
+                cropRectNormalized.origin.x = 1 - cropRectNormalized.maxX
+            } else {
+                isFlippedVertical.toggle()
+                cropRectNormalized.origin.y = 1 - cropRectNormalized.maxY
+            }
+            rotation = Self.wrapped(-rotation)
+            straightening = -straightening
+        }
+
+        /// The same angle from 0 up to a full turn.
+        private static func wrapped(_ angle: Double) -> Double {
+            let rest = angle.truncatingRemainder(dividingBy: 2 * .pi)
+            return rest < 0 ? rest + 2 * .pi : rest
+        }
     }
 
     @State private var currentState: EditingState
@@ -784,24 +816,14 @@ struct PhotoEditorView: View {
     private var rotateAdjustmentPanel: some View {
         HStack(spacing: 20) {
             Button {
-                recordState()
-                // Rotate CCW (subtract pi/2)
-                currentState.rotation -= .pi / 2
-                if currentState.rotation < 0 {
-                    currentState.rotation += .pi * 2
-                }
+                turn(clockwise: false)
             } label: {
                 Label("Rotate Left", systemImage: "rotate.left")
             }
             .buttonStyle(.bordered)
             
             Button {
-                recordState()
-                // Rotate CW (add pi/2)
-                currentState.rotation += .pi / 2
-                if currentState.rotation >= .pi * 2 {
-                    currentState.rotation -= .pi * 2
-                }
+                turn(clockwise: true)
             } label: {
                 Label("Rotate Right", systemImage: "rotate.right")
             }
@@ -811,7 +833,7 @@ struct PhotoEditorView: View {
             
             Button {
                 recordState()
-                currentState.isFlippedHorizontal.toggle()
+                currentState.flip(horizontally: true)
             } label: {
                 Label("Flip Horizontally", systemImage: "arrow.left.and.right.righttriangle.left.and.righttriangle.right")
             }
@@ -820,13 +842,20 @@ struct PhotoEditorView: View {
             
             Button {
                 recordState()
-                currentState.isFlippedVertical.toggle()
+                currentState.flip(horizontally: false)
             } label: {
                 Label("Flip Vertically", systemImage: "arrow.up.and.down.righttriangle.up.and.righttriangle.down")
             }
             .buttonStyle(.bordered)
             .tint(currentState.isFlippedVertical ? Color.accentColor : Color.secondary)
         }
+    }
+
+    private func turn(clockwise: Bool) {
+        recordState()
+        currentState.turn(clockwise: clockwise)
+        // A 16:9 crop is 9:16 now.
+        if selectedAspectRatio != .square { selectedAspectRatio = .free }
     }
 
     // MARK: - Annotate Panel

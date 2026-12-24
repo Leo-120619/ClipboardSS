@@ -267,17 +267,15 @@ public sealed class DeviceManager : IDisposable
             check = _links.BeginCheck();
             recentHost = _links.RecentHosts(_clock()).GetValueOrDefault(device.Id);
         }
-        var tried = DeviceLiveness.CandidateHosts(device, _network.VisiblePeers, recentHost);
-        var report = await DeviceLiveness.VerifyAsync(device, tried, PingAsync, cancellationToken).ConfigureAwait(false);
+        var hosts = DeviceLiveness.CandidateHosts(device, _network.VisiblePeers, recentHost);
+        var report = await DeviceLiveness.VerifyAsync(device, hosts, PingAsync, cancellationToken).ConfigureAwait(false);
         if (!report.VerifiedHosts.ContainsKey(device.Id))
         {
             var claimed = (await _network.SweepAsync(cancellationToken).ConfigureAwait(false))
                 .Where(peer => peer.Id == device.Id).ToArray();
+            // Also at an address tried before: it has just answered there, so only that ping was lost.
             report.Merge(await DeviceLiveness.VerifyAsync(
-                device,
-                claimed.Select(peer => peer.Host).Except(tried, StringComparer.OrdinalIgnoreCase),
-                PingAsync,
-                cancellationToken).ConfigureAwait(false));
+                device, claimed.Select(peer => peer.Host), PingAsync, cancellationToken).ConfigureAwait(false));
             // A v1 peer cannot answer a ping; its advertised version is the only signal.
             if (!report.VerifiedHosts.ContainsKey(device.Id) && claimed.Any(peer => peer.NeedsUpdate))
                 report.UpgradeRequired.Add(device.Id);
@@ -573,7 +571,7 @@ public sealed class DeviceManager : IDisposable
             if (isFolder)
             {
                 staging = Path.Combine(_stagingDirectory, id);
-                path = await ZipAsync(path, staging).ConfigureAwait(false);
+                path = await ZipAsync(path, staging, cancellation.Token).ConfigureAwait(false);
                 UpdateTransfer(id, entry => entry with { ByteCount = FileSize(path) });
             }
             var outcome = await _fileSender.SendAsync(
@@ -794,9 +792,9 @@ public sealed class DeviceManager : IDisposable
         }
     }
 
-    private static async Task<string> ZipAsync(string folder, string destination)
+    private static async Task<string> ZipAsync(string folder, string destination, CancellationToken cancellationToken)
     {
-        try { return await Task.Run(() => FolderArchiver.Zip(folder, destination)).ConfigureAwait(false); }
+        try { return await Task.Run(() => FolderArchiver.Zip(folder, destination, cancellationToken), cancellationToken).ConfigureAwait(false); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw new FileSendException("The folder could not be read.");

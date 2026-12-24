@@ -237,7 +237,7 @@ public sealed class ClipServerRouterTests
         public List<(Guid DeviceId, string RemoteHost)> Contacts { get; } = [];
         public void NoteContact(Guid deviceId, string remoteHost) => Contacts.Add((deviceId, remoteHost));
         public Guid? ClipSource { get; private set; }
-        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId)
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId, DateTimeOffset sentAt)
         {
             ClipSource = sourceDeviceId;
             return new(ReceiveStatus, null);

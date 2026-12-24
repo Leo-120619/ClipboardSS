@@ -65,6 +65,24 @@ struct ClipboardServiceTests {
         #expect(store.items.map(\.text) == ["two", "one"])
     }
 
+    @Test("what was copied before the app started is stored, but it is no new copy to send")
+    func monitorDoesNotReportWhatWasThereBefore() throws {
+        let pasteboard = FakePasteboard()
+        pasteboard.changeCount = 7
+        pasteboard.snapshot = ClipboardSnapshot(text: "from yesterday", imageData: nil)
+        let store = try ClipStore(storageDirectory: temporaryDirectory())
+        let monitor = ClipboardMonitor(pasteboard: pasteboard, store: store)
+
+        let atStart = try monitor.poll()
+        #expect(atStart == nil, "sending it would replace the clipboard of every device with every start")
+        #expect(store.items.map(\.text) == ["from yesterday"])
+
+        pasteboard.changeCount = 8
+        pasteboard.snapshot = ClipboardSnapshot(text: "new", imageData: nil)
+        let copied = try monitor.poll()
+        #expect(copied?.text == "new")
+    }
+
     @Test("monitor skips a pasteboard change the app marked as its own")
     func monitorSkipsIgnoredChange() throws {
         let pasteboard = FakePasteboard()

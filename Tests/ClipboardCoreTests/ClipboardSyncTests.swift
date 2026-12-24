@@ -131,16 +131,42 @@ struct ClipboardSyncTests {
         #expect(String(data: request.body, encoding: .utf8) == "hello")
     }
 
+    private func textPayload(_ text: String) -> ClipPayload {
+        ClipPayload(
+            id: UUID(), type: .text, createdAt: Date(), text: text,
+            previewText: text, contentHash: "ignored", sourceDeviceName: "Phone"
+        )
+    }
+
+    @Test("a clip that the next one overtook is listed, but does not replace it on the clipboard")
+    @MainActor
+    func overtakenClip() throws {
+        let pasteboard = FakePasteboard()
+        let store = try ClipStore(storageDirectory: try syncTemporaryDirectory())
+        let receiver = ClipReceiver(store: store, pasteboard: pasteboard)
+        let phone = UUID()
+        let copiedAt = Date()
+
+        _ = try receiver.receive(textPayload("copied second"), from: phone, sentAt: copiedAt.addingTimeInterval(2))
+        _ = try receiver.receive(textPayload("copied first"), from: phone, sentAt: copiedAt)
+        #expect(pasteboard.lastText == "copied second")
+        #expect(store.items.map(\.text) == ["copied first", "copied second"])
+
+        // Another device has an order, and a clock, of its own.
+        _ = try receiver.receive(textPayload("from the PC"), from: UUID(), sentAt: copiedAt.addingTimeInterval(1))
+        #expect(pasteboard.lastText == "from the PC")
+        // The phone's clock was set back: that is no delay on the way.
+        _ = try receiver.receive(textPayload("after the change"), from: phone, sentAt: copiedAt.addingTimeInterval(-60))
+        #expect(pasteboard.lastText == "after the change")
+    }
+
     @Test("a received clip that takes the place of an older one is no duplicate")
     @MainActor
     func clipReceiverAtTheCap() throws {
         let store = try ClipStore(storageDirectory: try syncTemporaryDirectory(), maxUnpinnedClips: 1)
         let receiver = ClipReceiver(store: store, pasteboard: FakePasteboard())
         func receive(_ text: String) throws -> ReceiveResult {
-            try receiver.receive(ClipPayload(
-                id: UUID(), type: .text, createdAt: Date(), text: text,
-                previewText: text, contentHash: "ignored", sourceDeviceName: "Phone"
-            ))
+            try receiver.receive(textPayload(text), from: UUID(), sentAt: Date())
         }
         #expect(try receive("one") != .duplicate)
         #expect(try receive("two") != .duplicate)
@@ -155,7 +181,7 @@ struct ClipboardSyncTests {
         let receiver = ClipReceiver(store: store, pasteboard: pasteboard)
         
         let payload = ClipPayload(id: UUID(), type: .text, createdAt: Date(), text: "hello net", previewText: "hello net", contentHash: "hashnet", sourceDeviceName: "Phone")
-        let result = try receiver.receive(payload)
+        let result = try receiver.receive(payload, from: UUID(), sentAt: Date())
         
         if case .added(let clip) = result {
             #expect(clip.text == "hello net")
@@ -184,7 +210,7 @@ struct ClipboardSyncTests {
             previewText: "Image", contentHash: "ignored", sourceDeviceName: "Phone"
         )
 
-        #expect(throws: (any Error).self) { try receiver.receive(payload) }
+        #expect(throws: (any Error).self) { try receiver.receive(payload, from: UUID(), sentAt: Date()) }
 
         #expect(store.items.isEmpty)
         let images = try FileManager.default.contentsOfDirectory(atPath: storage.appendingPathComponent("Images").path)
@@ -206,7 +232,7 @@ struct ClipboardSyncTests {
             previewText: "Image", contentHash: "ignored", sourceDeviceName: "Phone"
         )
 
-        let result = try receiver.receive(payload)
+        let result = try receiver.receive(payload, from: UUID(), sentAt: Date())
 
         guard case .added(let clip) = result else {
             Issue.record("Expected added")
@@ -225,7 +251,7 @@ struct ClipboardSyncTests {
         let receiver = ClipReceiver(store: store, pasteboard: pasteboard, monitor: monitor)
         let payload = ClipPayload(id: UUID(), type: .text, createdAt: Date(), text: "from phone", previewText: "from phone", contentHash: "ignored", sourceDeviceName: "Phone")
 
-        _ = try receiver.receive(payload)
+        _ = try receiver.receive(payload, from: UUID(), sentAt: Date())
         #expect(pasteboard.changeCount == 1)
         #expect(try monitor.poll() == nil)
 

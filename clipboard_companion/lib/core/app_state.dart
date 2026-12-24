@@ -14,6 +14,7 @@ import 'paired_device_store.dart';
 import 'peer_browser.dart';
 import 'replay_guard.dart';
 import 'pairing_coordinator.dart';
+import 'clip_order.dart';
 import 'clip_server.dart';
 import 'clip_sender.dart';
 import 'file_receiver.dart';
@@ -444,8 +445,9 @@ class AppState extends ChangeNotifier {
   List<ClipPayload> clips = [];
 
   /// Invoked after an incoming clip is stored. Desktop uses this to write
-  /// the clip to the system clipboard.
+  /// the clip to the system clipboard. Not called for one that a newer clip overtook.
   void Function(ClipPayload payload)? onClipReceived;
+  final _clipOrder = ClipOrder();
 
   String? get hostCode =>
       _coreNetworkingStarted ? pairingCoordinator.hostCode : null;
@@ -749,7 +751,11 @@ class AppState extends ChangeNotifier {
     unawaited(_saveClips());
   }
 
-  void _receiveClip(ClipPayload payload, String sourceDeviceId) {
+  void _receiveClip(
+    ClipPayload payload,
+    String sourceDeviceId,
+    DateTime sentAt,
+  ) {
     _addClip(payload);
     final now = _now();
     activity.add(
@@ -763,7 +769,9 @@ class AppState extends ChangeNotifier {
     );
     unawaited(_saveActivity());
     notifyListeners();
-    onClipReceived?.call(payload);
+    if (_clipOrder.isNewest(deviceId: sourceDeviceId, sentAt: sentAt)) {
+      onClipReceived?.call(payload);
+    }
   }
 
   /// The device paired last since the app started; "Add device" waits for it.
@@ -1000,6 +1008,11 @@ class AppState extends ChangeNotifier {
     notPairedDeviceIds.retainAll(paired);
   }
 
+  /// Every ClipboardSS device that answers on the subnet; replaced in tests.
+  @visibleForTesting
+  Future<List<Peer>> Function(http.Client client) sweepSubnet = (client) =>
+      SubnetSweeper.sweep(client: client);
+
   /// Pings the device at its mDNS and stored addresses; failing that, sweeps the
   /// subnet for hosts claiming its id on `/v1/id` and pings those. Only a valid pong
   /// makes it online or moves its stored host.
@@ -1013,25 +1026,22 @@ class AppState extends ChangeNotifier {
     final check = links.beginCheck();
     try {
       final ping = _devicePing(client);
-      final tried = candidateHosts(
+      final hosts = candidateHosts(
         device,
         peerBrowser.peers,
         recentHost: links.recentHosts(_now())[canonical],
       );
-      final report = await verifyDevice(device, tried, ping);
+      final report = await verifyDevice(device, hosts, ping);
       if (!report.verifiedHosts.containsKey(canonical)) {
-        final claimed = (await SubnetSweeper.sweep(
-          client: client,
+        final claimed = (await sweepSubnet(
+          client,
         )).where((peer) => canonicalDeviceId(peer.id) == canonical).toList();
+        // Also at an address tried before: it has just answered there, so only that
+        // ping was lost.
         report.merge(
-          await verifyDevice(
-            device,
-            claimed
-                .map((peer) => peer.host)
-                .where((host) => !tried.contains(host))
-                .toList(),
-            ping,
-          ),
+          await verifyDevice(device, [
+            for (final peer in claimed) peer.host,
+          ], ping),
         );
         // A v1 peer cannot answer a ping; its advertised version is the only signal.
         if (!report.verifiedHosts.containsKey(canonical) &&

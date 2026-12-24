@@ -296,7 +296,7 @@ void main() {
           pairedStore: store,
         ),
         pairedStore: store,
-        onClipReceived: (_, _) {},
+        onClipReceived: (_, _, _) {},
       ).buildHandler();
     }
 

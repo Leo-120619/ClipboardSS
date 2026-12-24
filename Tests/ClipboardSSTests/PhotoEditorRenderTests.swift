@@ -131,6 +131,45 @@ struct PhotoEditorRenderTests {
         #expect(abs(topLeft.x - 312.5) < 0.001 && abs(topLeft.y - 0) < 0.001, "top left at \(topLeft)")
     }
 
+    @Test(
+        "turning and mirroring do that to the picture as it is seen, and keep the part that was cropped",
+        arguments: [0, 1, 2, 3], [false, true]
+    )
+    func turnsAndFlipsKeepTheCrop(quarterTurns: Int, isFlipped: Bool) {
+        let image = CGSize(width: 1600, height: 900)
+        var start = PhotoEditorView.EditingState()
+        start.rotation = Double(quarterTurns) * .pi / 2
+        start.isFlippedHorizontal = isFlipped
+        start.straightening = 0.1
+        start.cropRectNormalized = CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.5)
+
+        /// Where a certain pixel of the image is seen, and how large the picture is.
+        func look(_ state: PhotoEditorView.EditingState) -> (pixel: CGPoint, size: CGSize) {
+            let transform = PhotoEditorView.editorTransform(state: state, imagePixelSize: image)
+            return (CGPoint(x: 700, y: 300).applying(transform), PhotoEditorView.editorCropSize(state: state, imagePixelSize: image))
+        }
+        func expect(_ state: PhotoEditorView.EditingState, _ x: CGFloat, _ y: CGFloat, _ size: CGSize, _ action: Comment) {
+            let seen = look(state)
+            #expect(abs(seen.pixel.x - x) < 0.001 && abs(seen.pixel.y - y) < 0.001, action)
+            #expect(abs(seen.size.width - size.width) < 0.001 && abs(seen.size.height - size.height) < 0.001, action)
+        }
+        let (pixel, size) = look(start)
+        let turnedSize = CGSize(width: size.height, height: size.width)
+
+        var right = start
+        right.turn(clockwise: true)
+        expect(right, size.height - pixel.y, pixel.x, turnedSize, "Rotate Right")
+        var left = start
+        left.turn(clockwise: false)
+        expect(left, pixel.y, size.width - pixel.x, turnedSize, "Rotate Left")
+        var mirrored = start
+        mirrored.flip(horizontally: true)
+        expect(mirrored, size.width - pixel.x, pixel.y, size, "Flip Horizontally")
+        var upsideDown = start
+        upsideDown.flip(horizontally: false)
+        expect(upsideDown, pixel.x, size.height - pixel.y, size, "Flip Vertically")
+    }
+
     @Test("a brush is twice as many pixels wide on a 2x image, so it matches 1x relative to the image")
     func brushSizeScalesWithRetinaPixels() throws {
         let rep = try #require(NSBitmapImageRep(

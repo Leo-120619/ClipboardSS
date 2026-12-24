@@ -63,6 +63,19 @@ struct ClipServerTests {
         #expect(outcome.elapsed < 2.5)
     }
 
+    @Test("an answered request is not kept in memory until its deadline")
+    func answeredRequestIsReleased() throws {
+        weak var request: ClipServer.IncomingRequest?
+        try {
+            let incoming = ClipServer.IncomingRequest()
+            _ = try incoming.reader.append(Data("POST /v1/file/chunk HTTP/1.1".utf8))
+            ClipServer.startDeadline(60, for: incoming) {}
+            request = incoming
+            #expect(request != nil)
+        }()
+        #expect(request == nil)
+    }
+
     @Test("oversized headers get 431 and the connection is closed")
     @MainActor
     func testOversizedHeadersGet431() async throws {

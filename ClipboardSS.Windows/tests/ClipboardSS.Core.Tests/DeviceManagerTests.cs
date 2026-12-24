@@ -430,6 +430,19 @@ public sealed class DeviceManagerTests : IDisposable
         Assert.Equal((ActivityStatus.Failed, "The other device stopped sending."), (entry.Status, entry.Detail));
     }
 
+    [Fact]
+    public async Task OneLostCheckDoesNotFailTheFilesThatAreBeingSent()
+    {
+        await PairAsync();
+        var checks = 0;
+        _lan.OnRequest = (path, _) => path == LivenessPing.Path && ++checks == 1
+            ? throw new IOException("Timed out")
+            : Task.CompletedTask;
+        Assert.Null(await _pc.Manager.SendFilesAsync([NewFile("a.txt"), NewFile("b.txt")], _phone.Identity.Id));
+        Assert.All(_pc.Manager.Snapshot().Activity, entry => Assert.Equal(ActivityStatus.Done, entry.Status));
+        Assert.Equal(["a.txt", "b.txt"], _phone.SavedFiles.Select(Path.GetFileName).Order());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -644,7 +657,7 @@ public sealed class DeviceManagerTests : IDisposable
         public byte[]? GetPairKey(Guid deviceId) => Store.GetKey(deviceId);
         public bool IsConnected(Guid deviceId) => Manager.Accepts(deviceId);
         public void NoteContact(Guid deviceId, string remoteHost) => Manager.NoteContact(deviceId, remoteHost);
-        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId)
+        public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId, DateTimeOffset sentAt)
         {
             lock (Received) Received.Add(payload);
             Manager.NoteClipReceived(payload, sourceDeviceId);

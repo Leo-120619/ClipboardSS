@@ -76,7 +76,7 @@ void main() {
           pairedStore: store,
         ),
         pairedStore: store,
-        onClipReceived: (clip, _) => received.add(clip),
+        onClipReceived: (clip, _, _) => received.add(clip),
       );
       return (server.buildHandler(), received);
     }

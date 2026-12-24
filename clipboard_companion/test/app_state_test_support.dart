@@ -144,6 +144,7 @@ Future<http.Response> postSealed(
   required String recipientId,
   required SecretKey key,
   String sourceHost = '10.0.0.2',
+  DateTime? sentAt,
 }) async {
   final envelope = await CryptoEnvelopeUtils.sealJson(
     json,
@@ -151,6 +152,7 @@ Future<http.Response> postSealed(
     sourceDeviceId: peerId,
     recipientDeviceId: recipientId,
     pairKey: key,
+    sentAt: sentAt,
   );
   return lan
       .clientFor(sourceHost)

@@ -222,6 +222,42 @@ struct AppModelShareTests {
         #expect(!FileManager.default.fileExists(atPath: drop.path))
     }
 
+    @Test("after a restart, a share still goes only to the device that was picked for it")
+    func pickedDeviceSurvivesRestart() async throws {
+        let fixture = try await ShareFixture(deviceCount: 2)
+        await fixture.goOnline(fixture.deviceIds)
+        let drop = try fixture.makeDrop()
+        fixture.model.enqueueShares(ShareInbox.pendingDrops(in: fixture.outbox))
+        await fixture.goOnline([fixture.deviceIds[1]])
+        fixture.model.completePendingSend(to: fixture.deviceIds[0])
+
+        let restarted = try await ShareFixture(deviceIds: fixture.deviceIds)
+        restarted.model.enqueueShares(ShareInbox.pendingDrops(in: fixture.outbox))
+        await restarted.goOnline([fixture.deviceIds[1]])
+        #expect(restarted.model.transfers.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: drop.path))
+
+        await restarted.goOnline([fixture.deviceIds[0]])
+        #expect(restarted.model.transfers.map(\.deviceId) == [fixture.deviceIds[0]])
+    }
+
+    @Test("removing the device a share was picked for discards that share")
+    func removingThePickedDeviceDiscardsTheShare() async throws {
+        let fixture = try await ShareFixture(deviceCount: 2)
+        await fixture.goOnline(fixture.deviceIds)
+        let drop = try fixture.makeDrop()
+        fixture.model.enqueueShares(ShareInbox.pendingDrops(in: fixture.outbox))
+        await fixture.goOnline([fixture.deviceIds[1]])
+        fixture.model.completePendingSend(to: fixture.deviceIds[0])
+
+        await fixture.model.unpairDevice(fixture.deviceIds[0])
+        await fixture.goOnline([])
+        await fixture.goOnline([fixture.deviceIds[1]])
+
+        #expect(fixture.model.transfers.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: drop.path))
+    }
+
     @Test("a share for a clock-skewed device says the clock is out of sync")
     func clockSkewedTargetReportsClockMessage() async throws {
         let fixture = try await ShareFixture()
@@ -286,8 +322,14 @@ private struct ShareFixture {
 
     /// Devices use a TEST-NET address; sends go through the fake transport in
     /// `makeTestAppModel`, so nothing touches the network.
-    init(deviceCount: Int = 1, transport: PeerTransport = TestPeerTransport()) async throws {
-        deviceIds = (0..<deviceCount).map { _ in UUID() }
+    /// - Parameter deviceIds: those of an earlier fixture, for the same devices after a restart.
+    init(
+        deviceCount: Int = 1,
+        deviceIds: [UUID]? = nil,
+        transport: PeerTransport = TestPeerTransport()
+    ) async throws {
+        let deviceIds = deviceIds ?? (0..<deviceCount).map { _ in UUID() }
+        self.deviceIds = deviceIds
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("AppModelShareTests-\(UUID().uuidString)", isDirectory: true)
         let store = try ClipStore(storageDirectory: directory)

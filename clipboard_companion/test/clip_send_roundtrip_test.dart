@@ -40,7 +40,7 @@ void main() {
         pairedStore: receiverStore,
       ),
       pairedStore: receiverStore,
-      onClipReceived: (clip, _) => received.add(clip),
+      onClipReceived: (clip, _, _) => received.add(clip),
     ).buildHandler();
 
     final senderStore = await makePairedStore(macId, key);

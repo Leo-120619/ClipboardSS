@@ -6,6 +6,39 @@ import Testing
 @MainActor
 @Suite("App model receive prompt")
 struct AppModelReceiveTests {
+    @Test("the app goes on working while it waits for the folder")
+    func promptDoesNotStopTheApp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("a.txt")
+        try Data("A".utf8).write(to: file)
+        let store = try ClipStore(storageDirectory: root.appendingPathComponent("Store", isDirectory: true))
+        let model = try makeTestAppModel(store: store, pasteboard: ReceiveFakePasteboard())
+        let phone = UUID()
+        try await model.addPairedDevice(phone)
+        model.receiveModeProvider = { .askEveryTime }
+        var worked = false
+        model.chooseReceiveDirectory = {
+            // Like a real dialog, it keeps the run loop going until the user has answered.
+            Task { @MainActor in worked = true }
+            let end = Date(timeIntervalSinceNow: 3)
+            while !worked, Date() < end { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05)) }
+            return nil
+        }
+        var notified: [URL] = []
+        model.onReceivedFileCompleted = { notified.append($0) }
+
+        // The events of the file receiver come as tasks on the main actor.
+        Task { @MainActor in
+            model.handleReceiveEvent(.started(transferId: "a", fileName: "a.txt", fileSize: 1, sourceDeviceId: phone))
+            model.handleReceiveEvent(.completed(transferId: "a", url: file))
+        }
+        try await eventually { !notified.isEmpty }
+        #expect(worked)
+        #expect(notified == [file], "without an answer the file stays where it is")
+    }
+
     @Test("the folder prompt moves the file it was opened for, even if transfers change while it is up")
     func receivePromptUsesTransferIdNotIndex() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -39,6 +72,7 @@ struct AppModelReceiveTests {
 
         model.handleReceiveEvent(.started(transferId: "a", fileName: "a.txt", fileSize: 1, sourceDeviceId: phone))
         model.handleReceiveEvent(.completed(transferId: "a", url: fileA))
+        try await eventually { notified.count == 2 }
 
         let transferA = try #require(model.transfers.first { $0.id == "a" })
         let transferB = try #require(model.transfers.first { $0.id == "b" })

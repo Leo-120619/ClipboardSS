@@ -44,7 +44,7 @@ struct AppModelBroadcastTests {
             previewText: "from phone", contentHash: "ignored", sourceDeviceName: "Phone"
         )
 
-        _ = try fixture.receiver.receive(payload)
+        _ = try fixture.receiver.receive(payload, from: UUID(), sentAt: Date())
         fixture.tick()
 
         #expect(fixture.store.items.map(\.text) == ["from phone"])
@@ -75,7 +75,7 @@ struct AppModelBroadcastTests {
             previewText: "Image", contentHash: "ignored", sourceDeviceName: "Phone"
         )
 
-        _ = try fixture.receiver.receive(payload)
+        _ = try fixture.receiver.receive(payload, from: UUID(), sentAt: Date())
         fixture.tick()
 
         #expect(fixture.store.items.count == 1)

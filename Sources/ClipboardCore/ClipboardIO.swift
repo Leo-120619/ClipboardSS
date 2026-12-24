@@ -58,6 +58,7 @@ public final class ClipboardWriter {
 public final class ClipboardMonitor {
     private let pasteboard: PasteboardClient
     private let store: ClipStore
+    private let changeCountAtStart: Int
     private var lastChangeCount: Int?
     /// The change count whose capture already failed once; its next failure is final.
     private var retriedChangeCount: Int?
@@ -65,6 +66,7 @@ public final class ClipboardMonitor {
     public init(pasteboard: PasteboardClient, store: ClipStore) {
         self.pasteboard = pasteboard
         self.store = store
+        changeCountAtStart = pasteboard.currentChangeCount()
     }
 
     /// Treats the pasteboard's current contents as already seen, so the next
@@ -77,6 +79,8 @@ public final class ClipboardMonitor {
     /// Records a new local copy and returns its clip, or nil when the
     /// pasteboard has not changed, the change was the app's own write, or the
     /// item is sensitive or empty. Only the returned clip should be broadcast.
+    /// What was copied before the app started is recorded too, but not returned:
+    /// sending it would replace every device's clipboard with each start.
     /// A change whose capture throws is retried once on the next poll, then dropped.
     @discardableResult
     public func poll() throws -> ClipItem? {
@@ -88,7 +92,8 @@ public final class ClipboardMonitor {
         let previousChangeCount = lastChangeCount
         lastChangeCount = currentChangeCount
         do {
-            return try capture(pasteboard.readSnapshot())
+            let clip = try capture(pasteboard.readSnapshot())
+            return currentChangeCount == changeCountAtStart ? nil : clip
         } catch {
             if retriedChangeCount != currentChangeCount {
                 retriedChangeCount = currentChangeCount

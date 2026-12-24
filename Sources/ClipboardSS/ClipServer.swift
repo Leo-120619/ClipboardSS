@@ -167,7 +167,7 @@ public final class ClipServer: @unchecked Sendable {
 
     /// What has arrived on one connection. Its receives run one after another; only `settle` is
     /// also called from elsewhere.
-    private final class IncomingRequest: @unchecked Sendable {
+    final class IncomingRequest: @unchecked Sendable {
         var reader = HTTPRequestReader()
         private let lock = NSLock()
         private var isSettled = false
@@ -204,12 +204,24 @@ public final class ClipServer: @unchecked Sendable {
 
         let incoming = IncomingRequest()
         connection.start(queue: .global())
-        DispatchQueue.global().asyncAfter(deadline: .now() + requestDeadline) {
-            guard incoming.settle() else { return }
+        Self.startDeadline(requestDeadline, for: incoming) {
             logToFile("ClipServer: No complete request within deadline; closing connection")
             connection.cancel()
         }
         receive(incoming, on: connection)
+    }
+
+    /// Calls `close` if the request is not complete in time. Holds the request weakly: what has arrived of it (4 MB
+    /// for each chunk of a file) would otherwise stay in memory until the deadline, long after it was answered.
+    static func startDeadline(
+        _ seconds: TimeInterval,
+        for incoming: IncomingRequest,
+        close: @escaping @Sendable () -> Void
+    ) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { [weak incoming] in
+            guard let incoming, incoming.settle() else { return }
+            close()
+        }
     }
 
     private func connectionEnded() {
@@ -334,7 +346,7 @@ public final class ClipServer: @unchecked Sendable {
             }
 
             if let remoteHost { onAuthenticatedContact?(envelope.sourceDeviceId, remoteHost) }
-            let result = try await receiver.receive(opened.payload)
+            let result = try await receiver.receive(opened.payload, from: envelope.sourceDeviceId, sentAt: opened.sentAt)
             onClipReceived?(envelope.sourceDeviceId, opened.payload.type)
             let status = (result == .duplicate) ? "duplicate" : "ok"
             return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data("{\"status\":\"\(status)\"}".utf8))

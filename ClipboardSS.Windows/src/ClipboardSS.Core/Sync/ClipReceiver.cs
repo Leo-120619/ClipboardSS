@@ -9,19 +9,45 @@ public enum ReceiveStatus
     Duplicate,
 }
 
-public sealed record ReceiveResult(ReceiveStatus Status, ClipItem? Clip = null);
+/// <param name="IsOnClipboard">False for a clip that was only listed, because a newer one had overtaken it.</param>
+public sealed record ReceiveResult(ReceiveStatus Status, ClipItem? Clip = null, bool IsOnClipboard = true);
 
+/// <summary>
+/// Which clip each device sent last. Every copy travels on its own, so a large picture can arrive after the text that
+/// was copied next. It is still a clip to list, but must not replace that text on the clipboard.
+/// </summary>
+internal sealed class ClipOrder
+{
+    /// <summary>No request takes longer to arrive. A clip that seems older than this was not overtaken: the clock of
+    /// its device was set back.</summary>
+    private static readonly TimeSpan LongestDelay = TimeSpan.FromSeconds(15);
+
+    private readonly Dictionary<Guid, DateTimeOffset> _newest = [];
+
+    /// <summary>Whether nothing the device sent later has arrived before this clip.</summary>
+    public bool IsNewest(Guid deviceId, DateTimeOffset sentAt)
+    {
+        var delay = _newest.TryGetValue(deviceId, out var newest) ? newest - sentAt : TimeSpan.Zero;
+        if (delay > TimeSpan.Zero && delay <= LongestDelay) return false;
+        _newest[deviceId] = sentAt;
+        return true;
+    }
+}
+
+/// <summary>Stores what paired devices send and puts it on the clipboard. Not thread-safe.</summary>
 public sealed class ClipReceiver(
     ClipStore store,
     IPasteboardClient pasteboard,
     IImageValidator? imageValidator = null)
 {
     private readonly IImageValidator _imageValidator = imageValidator ?? new MagicNumberImageValidator();
+    private readonly ClipOrder _order = new();
 
-    public ReceiveResult Receive(ClipPayload payload)
+    public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId, DateTimeOffset sentAt)
     {
         var known = store.Items.Select(item => item.Id).ToHashSet();
         ClipItem clip;
+        Action write;
         switch (payload.Type)
         {
             case ClipType.Text:
@@ -31,8 +57,7 @@ public sealed class ClipReceiver(
                 }
 
                 clip = store.AddText(payload.Text);
-                pasteboard.ClearContents();
-                pasteboard.WriteText(payload.Text);
+                write = () => pasteboard.WriteText(payload.Text);
                 break;
             case ClipType.Image:
                 if (payload.ImageBase64 is null)
@@ -59,15 +84,21 @@ public sealed class ClipReceiver(
                     imageData,
                     payload.ImageExtension ?? "png",
                     payload.PreviewText);
-                pasteboard.ClearContents();
-                pasteboard.WriteImageData(imageData);
+                write = () => pasteboard.WriteImageData(imageData);
                 break;
             default:
                 throw new InvalidDataException("Unknown clip type.");
         }
 
+        var isNewest = _order.IsNewest(sourceDeviceId, sentAt);
+        if (isNewest)
+        {
+            pasteboard.ClearContents();
+            write();
+        }
+
         return known.Contains(clip.Id)
-            ? new ReceiveResult(ReceiveStatus.Duplicate)
-            : new ReceiveResult(ReceiveStatus.Added, clip);
+            ? new ReceiveResult(ReceiveStatus.Duplicate, IsOnClipboard: isNewest)
+            : new ReceiveResult(ReceiveStatus.Added, clip, isNewest);
     }
 }

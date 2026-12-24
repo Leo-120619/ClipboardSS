@@ -425,6 +425,20 @@ struct AppModelDevicesTests {
         #expect(lan.sweeps == searches + 1)
     }
 
+    @Test("one lost check does not fail the files that are being sent")
+    func oneLostCheck() async throws {
+        try await pair()
+        var checks = 0
+        lan.onRequest = { request in
+            guard request.path == LivenessPing.path else { return }
+            checks += 1
+            if checks == 1 { throw URLError(.timedOut) }
+        }
+        #expect(try await sendFiles("a.txt", "b.txt") == nil)
+        #expect(mac.activity.map(\.status) == [.done, .done])
+        #expect(phone.savedFiles.sorted() == ["a.txt", "b.txt"])
+    }
+
     @Test("receiving a file can be stopped, and the sender is told")
     func receivingCanBeStopped() async throws {
         try await pair()

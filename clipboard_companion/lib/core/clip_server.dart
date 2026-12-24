@@ -127,7 +127,11 @@ class ClipServer {
   final DeviceIdentity identity;
   final PairingCoordinator pairingCoordinator;
   final PairedDeviceStore pairedStore;
-  final void Function(ClipPayload payload, String sourceDeviceId)
+  final void Function(
+    ClipPayload payload,
+    String sourceDeviceId,
+    DateTime sentAt,
+  )
   onClipReceived;
   final FileReceiver? fileReceiver;
 
@@ -429,12 +433,13 @@ class ClipServer {
         recipientDeviceId: identity.id,
         pairKey: key,
       );
+      final sentAt = sentAtOf(json);
       // Only after a successful open, and before any side effect.
       final rejection = replayRejection(
         replayGuard.check(
           sourceDeviceId: envelope.sourceDeviceId,
           nonce: envelope.nonce,
-          sentAt: sentAtOf(json),
+          sentAt: sentAt,
         ),
       );
       if (rejection != null) {
@@ -453,7 +458,7 @@ class ClipServer {
         envelope.sourceDeviceId,
         _remoteHost(request),
       );
-      onClipReceived(payload, envelope.sourceDeviceId);
+      onClipReceived(payload, envelope.sourceDeviceId, sentAt);
 
       return Response.ok('OK');
     } catch (e) {

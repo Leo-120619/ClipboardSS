@@ -44,7 +44,7 @@ public interface IClipServerBackend
     /// </summary>
     void NoteContact(Guid deviceId, string remoteHost) { }
     /// <param name="sourceDeviceId">The envelope's authenticated sender.</param>
-    ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId);
+    ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId, DateTimeOffset sentAt);
     /// <param name="sourceDeviceId">The envelope's authenticated sender; it owns the session.</param>
     Task<FileReceiveResult> HandleFileOfferAsync(FileOfferPayload offer, byte[] pairKey, Guid sourceDeviceId, CancellationToken cancellationToken) =>
         Task.FromResult(new FileReceiveResult(404, "unsupported"));
@@ -126,7 +126,7 @@ public sealed class ClipServerRouter(DeviceIdentity identity, IClipServerBackend
                 var opened = EnvelopeCrypto.OpenStamped<ClipPayload>(envelope, EnvelopePurpose.Clip, identity.Id, key);
                 if (ReplayRejection(envelope, opened.SentAt) is { } rejected) return rejected;
                 backend.NoteContact(envelope.SourceDeviceId, remoteHost);
-                var result = backend.Receive(opened.Payload, envelope.SourceDeviceId);
+                var result = backend.Receive(opened.Payload, envelope.SourceDeviceId, opened.SentAt);
                 var status = result.Status == ReceiveStatus.Duplicate ? "duplicate" : "ok";
                 return JsonResponse(200, Encoding.UTF8.GetBytes($"{{\"status\":\"{status}\"}}"));
             }

@@ -66,8 +66,8 @@ public sealed class SyncCoreTests
         var receiver = new ClipReceiver(store, pasteboard);
         var payload = TextPayload("hello net");
 
-        var first = receiver.Receive(payload);
-        var second = receiver.Receive(payload with { Id = Guid.NewGuid() });
+        var first = receiver.Receive(payload, Phone, DateTimeOffset.UtcNow);
+        var second = receiver.Receive(payload with { Id = Guid.NewGuid() }, Phone, DateTimeOffset.UtcNow);
 
         Assert.Equal(ReceiveStatus.Added, first.Status);
         Assert.Equal(ReceiveStatus.Duplicate, second.Status);
@@ -76,13 +76,35 @@ public sealed class SyncCoreTests
     }
 
     [Fact]
+    public void AClipThatTheNextOneOvertookIsListedButDoesNotReplaceItOnTheClipboard()
+    {
+        using var directory = new TemporaryDirectory();
+        var store = new ClipStore(directory.Path);
+        var pasteboard = new FakePasteboard();
+        var receiver = new ClipReceiver(store, pasteboard);
+        var copiedAt = DateTimeOffset.UtcNow;
+
+        Assert.True(receiver.Receive(TextPayload("copied second"), Phone, copiedAt.AddSeconds(2)).IsOnClipboard);
+        Assert.False(receiver.Receive(TextPayload("copied first"), Phone, copiedAt).IsOnClipboard);
+        Assert.Equal("copied second", pasteboard.LastText);
+        Assert.Equal(["copied first", "copied second"], store.Items.Select(item => item.Text));
+
+        // Another device has an order, and a clock, of its own.
+        receiver.Receive(TextPayload("from the Mac"), Guid.NewGuid(), copiedAt.AddSeconds(1));
+        Assert.Equal("from the Mac", pasteboard.LastText);
+        // The phone's clock was set back: that is no delay on the way.
+        receiver.Receive(TextPayload("after the change"), Phone, copiedAt.AddMinutes(-1));
+        Assert.Equal("after the change", pasteboard.LastText);
+    }
+
+    [Fact]
     public void AClipThatTakesThePlaceOfAnOlderOneIsNoDuplicate()
     {
         using var directory = new TemporaryDirectory();
         var receiver = new ClipReceiver(new ClipStore(directory.Path, maxUnpinnedClips: 1), new FakePasteboard());
 
-        Assert.Equal(ReceiveStatus.Added, receiver.Receive(TextPayload("one")).Status);
-        Assert.Equal(ReceiveStatus.Added, receiver.Receive(TextPayload("two")).Status);
+        Assert.Equal(ReceiveStatus.Added, receiver.Receive(TextPayload("one"), Phone, DateTimeOffset.UtcNow).Status);
+        Assert.Equal(ReceiveStatus.Added, receiver.Receive(TextPayload("two"), Phone, DateTimeOffset.UtcNow).Status);
     }
 
     [Fact]
@@ -107,7 +129,7 @@ public sealed class SyncCoreTests
             SourceDeviceName = "Phone",
         };
 
-        Assert.Throws<InvalidDataException>(() => receiver.Receive(payload));
+        Assert.Throws<InvalidDataException>(() => receiver.Receive(payload, Phone, DateTimeOffset.UtcNow));
 
         Assert.Empty(store.Items);
         Assert.Empty(Directory.GetFiles(System.IO.Path.Combine(directory.Path, "Images")));
@@ -134,7 +156,7 @@ public sealed class SyncCoreTests
             SourceDeviceName = "Phone",
         };
 
-        var result = receiver.Receive(payload);
+        var result = receiver.Receive(payload, Phone, DateTimeOffset.UtcNow);
 
         Assert.Equal(ReceiveStatus.Added, result.Status);
         Assert.EndsWith(".png", store.Items[0].ImagePath);
@@ -479,6 +501,8 @@ public sealed class SyncCoreTests
 
     private static readonly byte[] OnePixelPng = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+
+    private static readonly Guid Phone = Guid.NewGuid();
 
     private static ClipPayload TextPayload(string text) => new()
     {

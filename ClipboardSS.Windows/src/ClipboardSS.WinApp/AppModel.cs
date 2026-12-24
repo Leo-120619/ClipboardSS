@@ -310,18 +310,19 @@ public sealed class AppModel : INotifyPropertyChanged, IClipServerBackend, IDisp
     public bool IsConnected(Guid deviceId) => Devices.Accepts(deviceId);
     public void NoteContact(Guid deviceId, string remoteHost) => Devices.NoteContact(deviceId, remoteHost);
 
-    public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId)
+    public ReceiveResult Receive(ClipPayload payload, Guid sourceDeviceId, DateTimeOffset sentAt)
     {
         var received = _dispatcher.Invoke(() =>
         {
-            _lastWrittenHash = payload.Type switch
+            var result = _receiver.Receive(payload, sourceDeviceId, sentAt);
+            // Windows reports this write as a change of the clipboard later on; it is not to be sent on.
+            if (result.IsOnClipboard) _lastWrittenHash = payload.Type switch
             {
                 ClipType.Text when payload.Text is not null => ContentHasher.TextHash(payload.Text),
                 ClipType.Image when payload.ImageBase64 is not null =>
                     ContentHasher.ImageHash(Convert.FromBase64String(payload.ImageBase64)),
                 _ => payload.ContentHash,
             };
-            var result = _receiver.Receive(payload);
             Refresh();
             return result;
         });

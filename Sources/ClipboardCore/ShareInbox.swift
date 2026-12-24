@@ -50,7 +50,7 @@ public enum ShareInbox {
                 if let path = item.path {
                     let source = URL(fileURLWithPath: path).resolvingSymlinksInPath()
                     if FolderArchiver.isDirectory(source) {
-                        names.append(try FolderArchiver.zip(source, into: drop.directory).lastPathComponent)
+                        names.append(try FolderArchiver().zip(source, into: drop.directory).lastPathComponent)
                     } else {
                         let name = uniqueName(source.lastPathComponent, existing: names)
                         try FileManager.default.copyItem(at: source, to: drop.directory.appendingPathComponent(name))
@@ -76,13 +76,17 @@ public enum ShareInbox {
     /// A complete drop the host can consume: its folder plus the resolved file URLs.
     public struct PendingDrop {
         public let directory: URL
-        public let fileURLs: [URL]
+        /// The files still to send.
+        public var fileURLs: [URL]
+        /// The device the user picked for it, if they were asked: it goes to no other.
+        public var deviceId: UUID?
         /// When the drop was finalized (its manifest's modification date).
         public let createdAt: Date
 
-        public init(directory: URL, fileURLs: [URL], createdAt: Date) {
+        public init(directory: URL, fileURLs: [URL], deviceId: UUID? = nil, createdAt: Date) {
             self.directory = directory
             self.fileURLs = fileURLs
+            self.deviceId = deviceId
             self.createdAt = createdAt
         }
     }
@@ -113,20 +117,28 @@ public enum ShareInbox {
             }
             let createdAt = (try? FileManager.default.attributesOfItem(atPath: manifestURL.path))?[.modificationDate]
                 as? Date ?? Date()
-            drops.append(PendingDrop(directory: dir, fileURLs: urls.compactMap { $0 }, createdAt: createdAt))
+            drops.append(PendingDrop(
+                directory: dir,
+                fileURLs: urls.compactMap { $0 },
+                deviceId: manifest.deviceId,
+                createdAt: createdAt
+            ))
         }
         return drops
     }
 
-    /// Rewrites a partly sent drop's manifest to list only `fileURLs` (the files still to send),
-    /// keeping its date, so a later re-read finds a complete drop of just those files.
-    public static func retain(_ fileURLs: [URL], in drop: PendingDrop) -> PendingDrop {
+    /// Rewrites the manifest of a drop that has changed, keeping its date: some of its files were sent, or the
+    /// user picked its device. A later re-read, such as after a restart, then finds it as it is now.
+    public static func save(_ drop: PendingDrop) {
         let manifestURL = drop.directory.appendingPathComponent(manifestName)
-        let manifest = ShareManifest(id: drop.directory.lastPathComponent, fileNames: fileURLs.map(\.lastPathComponent))
+        let manifest = ShareManifest(
+            id: drop.directory.lastPathComponent,
+            fileNames: drop.fileURLs.map(\.lastPathComponent),
+            deviceId: drop.deviceId
+        )
         if let data = try? JSONEncoder().encode(manifest), (try? data.write(to: manifestURL, options: .atomic)) != nil {
             try? FileManager.default.setAttributes([.modificationDate: drop.createdAt], ofItemAtPath: manifestURL.path)
         }
-        return PendingDrop(directory: drop.directory, fileURLs: fileURLs, createdAt: drop.createdAt)
     }
 
     /// Removes a consumed drop folder from the outbox.
@@ -195,10 +207,13 @@ public enum ShareInbox {
 public struct ShareManifest: Codable {
     public let id: String
     public let fileNames: [String]
+    /// The device the user picked for the drop, once they were asked.
+    public let deviceId: UUID?
 
-    public init(id: String, fileNames: [String]) {
+    public init(id: String, fileNames: [String], deviceId: UUID? = nil) {
         self.id = id
         self.fileNames = fileNames
+        self.deviceId = deviceId
     }
 }
 
