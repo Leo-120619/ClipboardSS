@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using ClipboardSS.Core.Crypto;
 using ClipboardSS.Core.Json;
@@ -8,10 +9,18 @@ namespace ClipboardSS.Core.Storage;
 public sealed class ClipStore
 {
     public static readonly TimeSpan DefaultExpiration = TimeSpan.FromDays(7);
+    public const int DefaultMaxUnpinnedClips = 500;
+    public const long DefaultMaxImageBytes = 500L * 1024 * 1024;
+
+    /// <summary>How much of a text its preview keeps. A list shows a few lines of it at most.</summary>
+    public const int MaxPreviewLength = 500;
 
     private readonly object _gate = new();
     private readonly Func<DateTimeOffset> _now;
     private readonly TimeSpan _expiration;
+    private readonly int _maxUnpinnedClips;
+    private readonly long _maxImageBytes;
+    private readonly Action<string> _deleteFile;
     private readonly string _metadataPath;
     private readonly string _imageDirectory;
     private List<ClipItem> _items;
@@ -19,11 +28,17 @@ public sealed class ClipStore
     public ClipStore(
         string storageDirectory,
         Func<DateTimeOffset>? now = null,
-        TimeSpan? expiration = null)
+        TimeSpan? expiration = null,
+        int maxUnpinnedClips = DefaultMaxUnpinnedClips,
+        long maxImageBytes = DefaultMaxImageBytes,
+        Action<string>? deleteFile = null)
     {
         StorageDirectory = Path.GetFullPath(storageDirectory);
         _now = now ?? (() => DateTimeOffset.UtcNow);
         _expiration = expiration ?? DefaultExpiration;
+        _maxUnpinnedClips = maxUnpinnedClips;
+        _maxImageBytes = maxImageBytes;
+        _deleteFile = deleteFile ?? File.Delete;
         _metadataPath = Path.Combine(StorageDirectory, "clips.json");
         _imageDirectory = Path.Combine(StorageDirectory, "Images");
         Directory.CreateDirectory(StorageDirectory);
@@ -61,13 +76,12 @@ public sealed class ClipStore
 
     public ClipItem AddText(string text)
     {
-        var trimmedPreview = text.Replace("\n", " ", StringComparison.Ordinal).Trim();
         var clip = new ClipItem
         {
             Type = ClipType.Text,
             CreatedAt = _now(),
             Text = text,
-            PreviewText = trimmedPreview.Length == 0 ? "Empty text" : trimmedPreview,
+            PreviewText = Preview(text, whenBlank: "Empty text"),
             ContentHash = ContentHasher.TextHash(text),
         };
 
@@ -94,17 +108,39 @@ public sealed class ClipStore
             var extension = SanitizedImageExtension(fileExtension);
             var fileName = $"{Guid.NewGuid():D}.{extension}";
             var relativePath = Path.Combine("Images", fileName);
-            AtomicFile.WriteAllBytes(Path.Combine(StorageDirectory, relativePath), data);
+            var path = Path.Combine(StorageDirectory, relativePath);
+            AtomicFile.WriteAllBytes(path, data);
             var clip = new ClipItem
             {
                 Type = ClipType.Image,
                 CreatedAt = _now(),
                 ImagePath = relativePath,
-                PreviewText = previewText,
+                PreviewText = Preview(previewText, whenBlank: "Image"),
                 ContentHash = hash,
             };
-            return Upsert(clip);
+            try
+            {
+                return Upsert(clip);
+            }
+            catch
+            {
+                // Nothing lists the file, so nothing would ever delete it.
+                TryDelete(path);
+                throw;
+            }
         }
+    }
+
+    /// <summary>The beginning of a text, on one line.</summary>
+    private static string Preview(string text, string whenBlank)
+    {
+        var start = text.AsSpan().TrimStart();
+        if (start.Length > MaxPreviewLength)
+        {
+            start = start[..(char.IsHighSurrogate(start[MaxPreviewLength - 1]) ? MaxPreviewLength - 1 : MaxPreviewLength)];
+        }
+
+        return start.IsEmpty ? whenBlank : start.TrimEnd().ToString().Replace('\n', ' ');
     }
 
     /// <summary>
@@ -172,9 +208,9 @@ public sealed class ClipStore
                 return;
             }
 
-            var clip = _items[index];
+            // The file first: if it cannot be deleted, memory and clips.json still agree.
+            DeleteImageFileIfNeeded(_items[index]);
             _items.RemoveAt(index);
-            DeleteImageFileIfNeeded(clip);
             Save();
         }
     }
@@ -189,13 +225,33 @@ public sealed class ClipStore
             {
                 return;
             }
-            _items.RemoveAll(item => !item.IsPinned && item.CreatedAt < cutoff);
+
+            // Only the clips whose files are gone, so that one that failed is tried again next time.
+            var removed = new HashSet<Guid>();
+            Exception? failure = null;
             foreach (var clip in expired)
             {
-                DeleteImageFileIfNeeded(clip);
+                try
+                {
+                    DeleteImageFileIfNeeded(clip);
+                    removed.Add(clip.Id);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    failure ??= exception;
+                }
             }
 
-            Save();
+            if (removed.Count > 0)
+            {
+                _items.RemoveAll(item => removed.Contains(item.Id));
+                Save();
+            }
+
+            if (failure is not null)
+            {
+                ExceptionDispatchInfo.Throw(failure);
+            }
         }
     }
 
@@ -230,10 +286,74 @@ public sealed class ClipStore
             return RefreshExisting(existing);
         }
 
+        var previousItems = _items.ToList();
         _items.Insert(0, clip);
-        Save();
+        var evicted = EvictForHistoryCaps();
+        try
+        {
+            Save();
+        }
+        catch
+        {
+            // Nothing is lost: memory goes back to what clips.json still lists.
+            _items = previousItems;
+            throw;
+        }
+
+        // Only once clips.json no longer lists them; a failure leaves an orphan file, not a broken clip.
+        foreach (var path in evicted.Where(item => item.ImagePath is not null).Select(FullImagePath))
+        {
+            TryDelete(path);
+        }
+
         return clip;
     }
+
+    /// <summary>
+    /// Takes the oldest unpinned clips out of memory until at most <see cref="_maxUnpinnedClips"/> of
+    /// them are left and images take up at most <see cref="_maxImageBytes"/>, and returns them so that
+    /// their files can be deleted after the save. Never a pinned clip, and never the newest.
+    /// </summary>
+    private List<ClipItem> EvictForHistoryCaps()
+    {
+        var unpinnedCount = _items.Count(item => !item.IsPinned);
+        var imageBytes = _items.Sum(ImageFileSize);
+        var evicted = new List<ClipItem>();
+        for (var index = _items.Count - 1; index > 0; index--)
+        {
+            var isOverCount = unpinnedCount > _maxUnpinnedClips;
+            if (!isOverCount && imageBytes <= _maxImageBytes)
+            {
+                break;
+            }
+
+            var clip = _items[index];
+            if (clip.IsPinned || (!isOverCount && clip.ImagePath is null))
+            {
+                continue;
+            }
+
+            imageBytes -= ImageFileSize(clip);
+            unpinnedCount--;
+            evicted.Add(clip);
+            _items.RemoveAt(index);
+        }
+
+        return evicted;
+    }
+
+    private long ImageFileSize(ClipItem clip)
+    {
+        if (clip.ImagePath is null)
+        {
+            return 0;
+        }
+
+        var file = new FileInfo(FullImagePath(clip));
+        return file.Exists ? file.Length : 0;
+    }
+
+    private string FullImagePath(ClipItem clip) => Path.Combine(StorageDirectory, clip.ImagePath!);
 
     private ClipItem RefreshExisting(ClipItem existing)
     {
@@ -257,15 +377,21 @@ public sealed class ClipStore
 
     private void DeleteImageFileIfNeeded(ClipItem clip)
     {
-        if (clip.ImagePath is null)
+        if (clip.ImagePath is not null && File.Exists(FullImagePath(clip)))
         {
-            return;
+            _deleteFile(FullImagePath(clip));
         }
+    }
 
-        var path = Path.Combine(StorageDirectory, clip.ImagePath);
-        if (File.Exists(path))
+    private void TryDelete(string path)
+    {
+        try
         {
-            File.Delete(path);
+            _deleteFile(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // It only takes up space.
         }
     }
 }

@@ -189,6 +189,25 @@ struct ClipStoreTests {
 
         #expect(FileManager.default.fileExists(atPath: oldURL.path), "clips.json on disk still lists the old image")
         #expect(store.items.map(\.id) == [old.id], "a failed save leaves memory as it was")
+
+        #expect(throws: (any Error).self) { try store.addImageData(Data([5, 5, 5, 5]), fileExtension: "png") }
+        let images = try FileManager.default.contentsOfDirectory(atPath: oldURL.deletingLastPathComponent().path)
+        #expect(images == [oldURL.lastPathComponent], "nothing would ever delete a file that no clip lists")
+    }
+
+    @Test("a preview is only the beginning of a long text")
+    func previewIsLimited() throws {
+        let store = try ClipStore(storageDirectory: temporaryDirectory())
+        let beginning = String(repeating: "a", count: ClipStore.maxPreviewLength - 1) + "😀"
+        let text = "\n  " + beginning + String(repeating: "b", count: 1_000_000)
+
+        let clip = try store.addText(text)
+        #expect(clip.text == text)
+        #expect(clip.previewText == beginning)
+        #expect(try store.addText("First line\nSecond line\n").previewText == "First line Second line")
+        #expect(try store.addText(" \n\t ").previewText == "Empty text")
+        #expect(try store.addImageData(Data([1]), fileExtension: "png", previewText: text).previewText == beginning)
+        #expect(try store.addImageData(Data([2]), fileExtension: "png", previewText: " ").previewText == "Image")
     }
 
     @Test("defaults cap history at 500 unpinned clips and 500 MB of images")

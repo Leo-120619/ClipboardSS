@@ -20,15 +20,15 @@ public final class ClipReceiver {
     }
 
     public func receive(_ payload: ClipPayload) throws -> ReceiveResult {
-        let initialCount = store.items.count
-        let addedClip: ClipItem
+        let knownIds = Set(store.items.map(\.id))
+        let clip: ClipItem
 
         switch payload.type {
         case .text:
             guard let text = payload.text else {
                 throw NSError(domain: "ClipReceiver", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing text payload"])
             }
-            addedClip = try store.addText(text)
+            clip = try store.addText(text)
             
             pasteboard.clearContents()
             pasteboard.writeText(text)
@@ -42,17 +42,13 @@ public final class ClipReceiver {
                 throw NSError(domain: "ClipReceiver", code: 3, userInfo: [NSLocalizedDescriptionKey: "Image payload is not a decodable image"])
             }
             let ext = payload.imageExtension ?? "png"
-            addedClip = try store.addImageData(data, fileExtension: ext, previewText: payload.previewText)
+            clip = try store.addImageData(data, fileExtension: ext, previewText: payload.previewText)
             
             pasteboard.clearContents()
             pasteboard.writeImageData(data)
             monitor?.ignoreCurrentChange()
         }
         
-        if initialCount == store.items.count {
-            return .duplicate
-        } else {
-            return .added(addedClip)
-        }
+        return knownIds.contains(clip.id) ? .duplicate : .added(clip)
     }
 }

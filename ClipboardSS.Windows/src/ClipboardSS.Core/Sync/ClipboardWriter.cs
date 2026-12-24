@@ -13,10 +13,10 @@ public sealed class ClipboardWriter(IPasteboardClient pasteboard, ClipStore stor
 {
     public void Copy(ClipItem clip)
     {
-        pasteboard.ClearContents();
         switch (clip.Type)
         {
             case ClipType.Text:
+                pasteboard.ClearContents();
                 pasteboard.WriteText(clip.Text ?? string.Empty);
                 break;
             case ClipType.Image:
@@ -26,7 +26,10 @@ public sealed class ClipboardWriter(IPasteboardClient pasteboard, ClipStore stor
                     throw new ClipboardWriterException(clip.Id);
                 }
 
-                pasteboard.WriteImageData(File.ReadAllBytes(path));
+                // Read first: if that fails, the clipboard keeps what it has.
+                var data = File.ReadAllBytes(path);
+                pasteboard.ClearContents();
+                pasteboard.WriteImageData(data);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(clip));

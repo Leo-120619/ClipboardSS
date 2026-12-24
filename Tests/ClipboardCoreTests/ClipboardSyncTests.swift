@@ -131,15 +131,31 @@ struct ClipboardSyncTests {
         #expect(String(data: request.body, encoding: .utf8) == "hello")
     }
 
+    @Test("a received clip that takes the place of an older one is no duplicate")
+    @MainActor
+    func clipReceiverAtTheCap() throws {
+        let store = try ClipStore(storageDirectory: try syncTemporaryDirectory(), maxUnpinnedClips: 1)
+        let receiver = ClipReceiver(store: store, pasteboard: FakePasteboard())
+        func receive(_ text: String) throws -> ReceiveResult {
+            try receiver.receive(ClipPayload(
+                id: UUID(), type: .text, createdAt: Date(), text: text,
+                previewText: text, contentHash: "ignored", sourceDeviceName: "Phone"
+            ))
+        }
+        #expect(try receive("one") != .duplicate)
+        #expect(try receive("two") != .duplicate)
+        #expect(try receive("two") == .duplicate)
+    }
+
     @Test("ClipReceiver text payload")
     @MainActor
-    func clipReceiverText() async throws {
+    func clipReceiverText() throws {
         let pasteboard = FakePasteboard()
         let store = try ClipStore(storageDirectory: try syncTemporaryDirectory())
-        let receiver = await ClipReceiver(store: store, pasteboard: pasteboard)
+        let receiver = ClipReceiver(store: store, pasteboard: pasteboard)
         
         let payload = ClipPayload(id: UUID(), type: .text, createdAt: Date(), text: "hello net", previewText: "hello net", contentHash: "hashnet", sourceDeviceName: "Phone")
-        let result = try await receiver.receive(payload)
+        let result = try receiver.receive(payload)
         
         if case .added(let clip) = result {
             #expect(clip.text == "hello net")

@@ -32,6 +32,19 @@ struct ClipboardServiceTests {
         #expect(pasteboard.lastImageData == data)
     }
 
+    @Test("an image whose file is gone leaves the pasteboard as it is")
+    func missingImageKeepsPasteboard() throws {
+        let pasteboard = FakePasteboard()
+        let store = try ClipStore(storageDirectory: temporaryDirectory())
+        let clip = try store.addImageData(Data([1, 2, 3]), fileExtension: "png")
+        try FileManager.default.removeItem(at: clip.resolvedImageURL(baseDirectory: store.storageDirectory))
+
+        #expect(throws: ClipboardWriterError.imageDataMissing(clip.id)) {
+            try ClipboardWriter(pasteboard: pasteboard, store: store).copy(clip)
+        }
+        #expect(pasteboard.clearCount == 0)
+    }
+
     @Test("monitor stores a text snapshot only when the pasteboard change count advances")
     func monitorStoresNewTextSnapshotOnce() throws {
         let pasteboard = FakePasteboard()

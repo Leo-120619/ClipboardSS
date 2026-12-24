@@ -109,6 +109,97 @@ public sealed class ClipStoreTests
         Assert.Equal([image.Id], store.Clips(string.Empty, ClipFilter.Pinned).Select(item => item.Id));
     }
 
+    [Fact]
+    public void APreviewIsOnlyTheBeginningOfALongText()
+    {
+        using var directory = new TemporaryDirectory();
+        var store = new ClipStore(directory.Path);
+        var text = "\n  " + new string('a', ClipStore.MaxPreviewLength - 1) + "😀" + new string('b', 1_000_000);
+
+        var clip = store.AddText(text);
+
+        Assert.Equal(text, clip.Text);
+        // Never half of a character that takes two places.
+        Assert.Equal(new string('a', ClipStore.MaxPreviewLength - 1), clip.PreviewText);
+        var image = store.AddImageData([1, 2, 3], "png", text);
+        Assert.Equal(clip.PreviewText, image.PreviewText);
+        Assert.Equal("Image", store.AddImageData([4, 5, 6], "png", " ").PreviewText);
+    }
+
+    [Fact]
+    public void HistoryIsCappedByCountAndSize()
+    {
+        using var directory = new TemporaryDirectory();
+        var store = new ClipStore(directory.Path, maxUnpinnedClips: 3, maxImageBytes: 10);
+        var pinned = store.AddText("pinned");
+        store.SetPinned(pinned.Id, true);
+        var texts = Enumerable.Range(0, 5).Select(index => store.AddText($"text {index}")).ToArray();
+
+        // The three newest unpinned clips stay; a pinned one is never removed.
+        Assert.Equal([texts[4].Id, texts[3].Id, texts[2].Id, pinned.Id], store.Items.Select(item => item.Id));
+
+        // Three images of 4 bytes are more than 10, so the oldest unpinned one goes, with its file.
+        var pinnedImage = store.AddImageData([1, 1, 1, 1], "png");
+        store.SetPinned(pinnedImage.Id, true);
+        var oldImage = store.AddImageData([2, 2, 2, 2], "png");
+        var newImage = store.AddImageData([3, 3, 3, 3], "png");
+
+        Assert.Contains(store.Items, item => item.Id == pinnedImage.Id);
+        Assert.Contains(store.Items, item => item.Id == newImage.Id);
+        Assert.DoesNotContain(store.Items, item => item.Id == oldImage.Id);
+        Assert.False(File.Exists(oldImage.ResolveImagePath(directory.Path)));
+        Assert.True(store.Items.Count(item => !item.IsPinned) <= 3);
+        Assert.Equal(
+            store.Items.Select(item => item.Id),
+            new ClipStore(directory.Path).Items.Select(item => item.Id));
+    }
+
+    [Fact]
+    public void AClipThatCannotBeSavedChangesNothing()
+    {
+        using var directory = new TemporaryDirectory();
+        var store = new ClipStore(directory.Path, maxUnpinnedClips: 1);
+        var old = store.AddImageData([4, 4, 4, 4], "png");
+        var metadata = System.IO.Path.Combine(directory.Path, "clips.json");
+        File.Delete(metadata);
+        Directory.CreateDirectory(metadata);
+
+        Assert.ThrowsAny<Exception>(() => store.AddText("new"));
+        Assert.ThrowsAny<Exception>(() => store.AddImageData([5, 5, 5, 5], "png"));
+
+        Assert.Equal([old.Id], store.Items.Select(item => item.Id));
+        Assert.Equal(
+            [old.ResolveImagePath(directory.Path)],
+            Directory.GetFiles(System.IO.Path.Combine(directory.Path, "Images")));
+    }
+
+    [Fact]
+    public void AClipWhoseFileCannotBeDeletedStaysListed()
+    {
+        using var directory = new TemporaryDirectory();
+        var clock = new TestClock(DateTimeOffset.FromUnixTimeSeconds(6_000));
+        var isInUse = true;
+        var store = new ClipStore(directory.Path, clock.Now, deleteFile: path =>
+        {
+            if (isInUse) throw new IOException("In use");
+            File.Delete(path);
+        });
+        var image = store.AddImageData([9, 9, 9, 9], "png");
+
+        Assert.Throws<IOException>(() => store.Delete(image.Id));
+        Assert.Equal([image.Id], store.Items.Select(item => item.Id));
+
+        clock.Advance(TimeSpan.FromDays(8));
+        store.AddText("fresh");
+        Assert.Throws<IOException>(store.CleanupExpiredClips);
+        Assert.Contains(store.Items, item => item.Id == image.Id);
+        Assert.Contains(new ClipStore(directory.Path, clock.Now).Items, item => item.Id == image.Id);
+
+        isInUse = false;
+        store.CleanupExpiredClips();
+        Assert.Equal(["fresh"], store.Items.Select(item => item.Text));
+    }
+
     [Theory]
     [InlineData("png", "png")]
     [InlineData("JPG", "jpg")]

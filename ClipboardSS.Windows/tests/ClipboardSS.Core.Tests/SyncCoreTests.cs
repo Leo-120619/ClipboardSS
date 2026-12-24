@@ -51,7 +51,10 @@ public sealed class SyncCoreTests
         Assert.NotNull(store.Items[0].LastCopiedAt);
 
         File.Delete(image.ResolveImagePath(directory.Path));
+        var clears = pasteboard.ClearCount;
         Assert.Throws<ClipboardWriterException>(() => writer.Copy(image));
+        // What was on the clipboard is still there.
+        Assert.Equal(clears, pasteboard.ClearCount);
     }
 
     [Fact]
@@ -70,6 +73,16 @@ public sealed class SyncCoreTests
         Assert.Equal(ReceiveStatus.Duplicate, second.Status);
         Assert.Single(store.Items);
         Assert.Equal("hello net", pasteboard.LastText);
+    }
+
+    [Fact]
+    public void AClipThatTakesThePlaceOfAnOlderOneIsNoDuplicate()
+    {
+        using var directory = new TemporaryDirectory();
+        var receiver = new ClipReceiver(new ClipStore(directory.Path, maxUnpinnedClips: 1), new FakePasteboard());
+
+        Assert.Equal(ReceiveStatus.Added, receiver.Receive(TextPayload("one")).Status);
+        Assert.Equal(ReceiveStatus.Added, receiver.Receive(TextPayload("two")).Status);
     }
 
     [Fact]

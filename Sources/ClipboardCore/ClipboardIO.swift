@@ -37,16 +37,17 @@ public final class ClipboardWriter {
     }
 
     public func copy(_ clip: ClipItem) throws {
-        pasteboard.clearContents()
-
         switch clip.type {
         case .text:
+            pasteboard.clearContents()
             pasteboard.writeText(clip.text ?? "")
         case .image:
+            // Read first: if that fails, the clipboard keeps what it has.
             let url = clip.resolvedImageURL(baseDirectory: store.storageDirectory)
             guard let data = try? Data(contentsOf: url) else {
                 throw ClipboardWriterError.imageDataMissing(clip.id)
             }
+            pasteboard.clearContents()
             pasteboard.writeImageData(data)
         }
 

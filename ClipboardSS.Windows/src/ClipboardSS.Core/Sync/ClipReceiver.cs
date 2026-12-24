@@ -20,7 +20,7 @@ public sealed class ClipReceiver(
 
     public ReceiveResult Receive(ClipPayload payload)
     {
-        var initialCount = store.Items.Count;
+        var known = store.Items.Select(item => item.Id).ToHashSet();
         ClipItem clip;
         switch (payload.Type)
         {
@@ -66,7 +66,7 @@ public sealed class ClipReceiver(
                 throw new InvalidDataException("Unknown clip type.");
         }
 
-        return initialCount == store.Items.Count
+        return known.Contains(clip.Id)
             ? new ReceiveResult(ReceiveStatus.Duplicate)
             : new ReceiveResult(ReceiveStatus.Added, clip);
     }

@@ -28,6 +28,8 @@ public final class ClipStore {
 
     public static let defaultMaxUnpinnedClips = 500
     public static let defaultMaxImageBytes = 500 * 1024 * 1024
+    /// How much of a text its preview keeps. A list shows a few lines of it at most.
+    public static let maxPreviewLength = 500
 
     public init(
         storageDirectory: URL,
@@ -65,15 +67,11 @@ public final class ClipStore {
 
     @discardableResult
     public func addText(_ text: String) throws -> ClipItem {
-        let trimmedPreview = text
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let preview = trimmedPreview.isEmpty ? "Empty text" : trimmedPreview
         let clip = ClipItem(
             type: .text,
             createdAt: now(),
             text: text,
-            previewText: preview,
+            previewText: Self.preview(of: text) ?? "Empty text",
             contentHash: ContentHasher.textHash(text)
         )
 
@@ -100,11 +98,24 @@ public final class ClipStore {
             type: .image,
             createdAt: now(),
             imagePath: relativePath,
-            previewText: previewText,
+            previewText: Self.preview(of: previewText) ?? "Image",
             contentHash: hash
         )
+        do {
+            return try upsert(clip)
+        } catch {
+            // Nothing lists the file, so nothing would ever delete it.
+            try? fileManager.removeItem(at: imageURL)
+            throw error
+        }
+    }
 
-        return try upsert(clip)
+    /// The beginning of a text, on one line; nil if it is blank.
+    private static func preview(of text: String) -> String? {
+        let line = text.drop(while: \.isWhitespace).prefix(maxPreviewLength)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return line.isEmpty ? nil : line
     }
 
     public func setPinned(_ id: UUID, _ isPinned: Bool) throws {
