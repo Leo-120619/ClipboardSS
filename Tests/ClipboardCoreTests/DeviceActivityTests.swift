@@ -65,13 +65,35 @@ struct DeviceActivityTests {
         log.add(entry("4", device: phone, at: at(minutes: 4)))
         log.add(entry("5", status: .cancelled, at: at(minutes: 5)))
         #expect(log.times(for: mac) == DeviceTimes(
-            lastSentAt: at(minutes: 1), lastReceivedAt: at(minutes: 2), lastFailedAt: at(minutes: 3), lastFailure: "Why."
+            lastSeenAt: at(minutes: 2), lastSentAt: at(minutes: 1), lastReceivedAt: at(minutes: 2),
+            lastFailedAt: at(minutes: 3), lastFailure: "Why."
         ))
         #expect(log.times(for: phone).lastSentAt == at(minutes: 4))
 
         // A send that goes through settles the earlier failure.
         log.add(entry("6", at: at(minutes: 6)))
-        #expect(log.times(for: mac) == DeviceTimes(lastSentAt: at(minutes: 6), lastReceivedAt: at(minutes: 2)))
+        #expect(log.times(for: mac) == DeviceTimes(
+            lastSeenAt: at(minutes: 6), lastSentAt: at(minutes: 6), lastReceivedAt: at(minutes: 2)
+        ))
+    }
+
+    /// "Offline · last seen 12:20" next to "Sent 2:10" would make no sense.
+    @Test("a device that took or sent something was seen then")
+    func exchangeCountsAsSeen() {
+        var log = DeviceActivityLog()
+        log.noteSeen(mac, at: at(minutes: 1))
+        log.add(entry("sent", at: at(minutes: 5)))
+        #expect(log.times(for: mac).lastSeenAt == at(minutes: 5))
+        log.add(entry("received", direction: .received, at: at(minutes: 6)))
+        #expect(log.times(for: mac).lastSeenAt == at(minutes: 6))
+        // Nobody answered these.
+        log.add(entry("failed", status: .failed, at: at(minutes: 7)))
+        log.add(entry("unconfirmed", kind: .file, status: .unconfirmed, at: at(minutes: 8)))
+        #expect(log.times(for: mac).lastSeenAt == at(minutes: 6))
+        // One that ended before the device was last seen changes nothing.
+        log.noteSeen(mac, at: at(minutes: 10))
+        log.add(entry("earlier", at: at(minutes: 9)))
+        #expect(log.times(for: mac).lastSeenAt == at(minutes: 10))
     }
 
     @Test("clearing the list keeps the times and what is still running")

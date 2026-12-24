@@ -86,6 +86,29 @@ void main() {
     expect(log.timesFor(mac).lastSentAt, at(6));
   });
 
+  // "Offline · last seen 12:20" next to "Sent 2:10" would make no sense.
+  test('a device that took or sent something was seen then', () {
+    DateTime at(int minutes) => start.add(Duration(minutes: minutes));
+    final log = DeviceActivityLog()
+      ..noteSeen(mac, at(1))
+      ..add(entry('sent', at: at(5)));
+    expect(log.timesFor(mac).lastSeenAt, at(5));
+    log.add(
+      entry('received', direction: ActivityDirection.received, at: at(6)),
+    );
+    expect(log.timesFor(mac).lastSeenAt, at(6));
+    // Nobody answered these.
+    log.add(entry('failed', status: ActivityStatus.failed, at: at(7)));
+    log.add(
+      entry('unconfirmed', status: ActivityStatus.unconfirmed, at: at(8)),
+    );
+    expect(log.timesFor(mac).lastSeenAt, at(6));
+    // One that ended before the device was last seen changes nothing.
+    log.noteSeen(mac, at(10));
+    log.add(entry('earlier', at: at(9)));
+    expect(log.timesFor(mac).lastSeenAt, at(10));
+  });
+
   test('clearing the list keeps the times and what is still running', () {
     final log = DeviceActivityLog();
     log.add(entry('done'));

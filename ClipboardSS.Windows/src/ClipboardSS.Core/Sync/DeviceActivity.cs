@@ -142,6 +142,8 @@ public sealed class DeviceActivityLog
             (ActivityDirection.Received, ActivityStatus.Done) => times with { LastReceivedAt = entry.Time },
             _ => times,
         };
+        // It answered, so it was there: "last seen" must not be older than what was exchanged.
+        if (entry.Status == ActivityStatus.Done && !(times.LastSeenAt > entry.Time)) NoteSeen(entry.DeviceId, entry.Time);
     }
 
     /// <summary>Drops entries that are too old or too many; running ones always stay.</summary>

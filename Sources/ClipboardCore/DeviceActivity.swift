@@ -169,6 +169,8 @@ public struct DeviceActivityLog: Sendable {
         default:
             return
         }
+        // It answered, so it was there: "last seen" must not be older than what was exchanged.
+        if entry.status == .done { device.lastSeenAt = max(device.lastSeenAt ?? entry.time, entry.time) }
         timesById[entry.deviceId] = device
     }
 

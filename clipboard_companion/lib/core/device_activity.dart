@@ -264,7 +264,12 @@ class DeviceActivityLog {
       ),
       _ => times,
     };
-    _times[entry.deviceId] = next;
+    // It answered, so it was there: "last seen" must not be older than what
+    // was exchanged.
+    final isNews =
+        entry.status == ActivityStatus.done &&
+        !(times.lastSeenAt?.isAfter(entry.time) ?? false);
+    _times[entry.deviceId] = isNews ? next.seen(entry.time) : next;
   }
 
   /// Drops entries that are too old or too many; running ones always stay.

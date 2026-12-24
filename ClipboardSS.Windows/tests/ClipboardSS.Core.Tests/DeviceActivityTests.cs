@@ -76,6 +76,26 @@ public sealed class DeviceActivityTests
         Assert.Equal(At(6), _log.TimesFor(Mac).LastSentAt);
     }
 
+    /// <summary>"Offline · last seen 12:20" next to "Sent 2:10" would make no sense.</summary>
+    [Fact]
+    public void ADeviceThatTookOrSentSomethingWasSeenThen()
+    {
+        static DateTimeOffset At(int minutes) => Start.AddMinutes(minutes);
+        _log.NoteSeen(Mac, At(1));
+        _log.Add(Entry("sent", at: At(5)));
+        Assert.Equal(At(5), _log.TimesFor(Mac).LastSeenAt);
+        _log.Add(Entry("received", direction: ActivityDirection.Received, at: At(6)));
+        Assert.Equal(At(6), _log.TimesFor(Mac).LastSeenAt);
+        // Nobody answered these.
+        _log.Add(Entry("failed", status: ActivityStatus.Failed, at: At(7)));
+        _log.Add(Entry("unconfirmed", status: ActivityStatus.Unconfirmed, at: At(8)));
+        Assert.Equal(At(6), _log.TimesFor(Mac).LastSeenAt);
+        // One that ended before the device was last seen changes nothing.
+        _log.NoteSeen(Mac, At(10));
+        _log.Add(Entry("earlier", at: At(9)));
+        Assert.Equal(At(10), _log.TimesFor(Mac).LastSeenAt);
+    }
+
     [Fact]
     public void ClearingTheListKeepsTheTimesAndWhatIsStillRunning()
     {
