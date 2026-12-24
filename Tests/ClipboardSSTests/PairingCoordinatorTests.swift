@@ -309,6 +309,54 @@ struct PairingCoordinatorTests {
         #expect(harness.coordinator.hostCode == nil)
     }
 
+    @Test("an answer from another device is refused before revealing")
+    func replyFromAnotherDeviceIsRefused() async throws {
+        // The chosen device answers with the id of one that is already paired: going on would
+        // replace that device's key and address.
+        let alreadyPaired = UUID()
+        let key = SymmetricKey(size: .bits256)
+        let body = try JSONSerialization.data(withJSONObject: [
+            "deviceId": alreadyPaired.uuidString,
+            "deviceName": "New tablet",
+            "ephemeralPublicKey": PairingSession().ephemeralPublicKey.base64EncodedString(),
+        ])
+        let answer = HTTPCodec.encodeResponse(HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: body))
+        let transport = ScriptedPeerTransport(responses: [answer, answer])
+        let harness = try PairingHarness(transport: transport)
+        try await harness.pairedStore.addDevice(PairedDevice(id: alreadyPaired, name: "Phone", host: "10.0.0.7"), key: key)
+
+        await #expect(throws: PairingError.wrongDevice) {
+            _ = try await harness.coordinator.startPairing(with: Peer(id: UUID(), name: "Tablet", host: "10.0.0.2", port: 51888), code: "123456")
+        }
+        #expect(transport.remaining == 1)
+        #expect(harness.coordinator.joinComparison == nil)
+        #expect(await harness.pairedStore.devices.map(\.host) == ["10.0.0.7"])
+        #expect(try await harness.pairedStore.getKey(for: alreadyPaired) == key)
+    }
+
+    @Test("pairing with this device itself is refused on both sides")
+    func ownDeviceIdIsRefused() async throws {
+        let harness = try PairingHarness()
+        _ = harness.coordinator.startHosting()
+        await #expect(throws: PairingError.wrongDevice) {
+            _ = try await harness.startWithoutReveal(initiatorId: harness.identity.id)
+        }
+        // The code is still good for a real device.
+        #expect(harness.coordinator.hostCode != nil)
+
+        await #expect(throws: PairingError.wrongDevice) {
+            _ = try await harness.coordinator.startPairing(with: Peer(id: harness.identity.id, name: "Me", host: "10.0.0.2", port: 51888), code: "123456")
+        }
+    }
+
+    @Test("a name from the other device is cleaned")
+    func initiatorNameIsCleaned() async throws {
+        let harness = try PairingHarness()
+        let code = harness.coordinator.startHosting()
+        _ = try await harness.start(initiatorId: harness.initiatorA, code: code, name: "Laptop\n\u{202E}gnp")
+        #expect(harness.coordinator.hostComparison?.deviceName == "Laptop gnp")
+    }
+
     @Test("the initiator surfaces a 409 from confirm as alreadyPaired")
     func initiatorSurfacesAlreadyPairedConflict() async throws {
         let target = DeviceIdentity(id: UUID(), name: "Phone")
@@ -371,12 +419,12 @@ private final class PairingHarness {
     }
 
     /// Plays the initiator side of `/v1/pair/start` only: a commitment to a fresh key.
-    func startWithoutReveal(initiatorId: UUID) async throws -> Started {
+    func startWithoutReveal(initiatorId: UUID, name: String = "Initiator") async throws -> Started {
         let session = PairingSession()
         let salt = PairingSession.randomSalt()
         let targetPublicKey = try await coordinator.handlePairStartRequest(
             initiatorId: initiatorId,
-            initiatorName: "Initiator",
+            initiatorName: name,
             commitmentBase64: PairingSession.commitment(publicKey: session.ephemeralPublicKey, salt: salt).base64EncodedString(),
             remoteHost: "10.0.0.9"
         )
@@ -384,8 +432,8 @@ private final class PairingHarness {
     }
 
     /// Plays `/v1/pair/start` and `/v1/pair/reveal`, and derives the proof the initiator would send to `/v1/pair/confirm`.
-    func start(initiatorId: UUID, code: String) async throws -> Initiation {
-        let started = try await startWithoutReveal(initiatorId: initiatorId)
+    func start(initiatorId: UUID, code: String, name: String = "Initiator") async throws -> Initiation {
+        let started = try await startWithoutReveal(initiatorId: initiatorId, name: name)
         let reveal = coordinator.handlePairRevealRequest(
             initiatorId: initiatorId,
             initiatorPubKeyBase64: started.session.ephemeralPublicKey.base64EncodedString(),
@@ -451,6 +499,7 @@ private final class ScriptedPeerTransport: PeerTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var responses: [Data]
     init(responses: [Data]) { self.responses = responses }
+    var remaining: Int { lock.withLock { responses.count } }
     func send(_ data: Data, to peer: Peer, timeout: TimeInterval) async throws -> Data {
         lock.withLock { responses.removeFirst() }
     }

@@ -3,13 +3,13 @@ import CryptoKit
 
 public struct PairedDevice: Codable, Equatable, Sendable, Identifiable {
     public let id: UUID
-    public var name: String
+    public let name: String
     public var host: String?
     public var connected: Bool
 
     public init(id: UUID, name: String, host: String? = nil, connected: Bool = true) {
         self.id = id
-        self.name = name
+        self.name = SafeName.device(name)
         self.host = host
         self.connected = connected
     }
@@ -18,7 +18,7 @@ public struct PairedDevice: Codable, Equatable, Sendable, Identifiable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
+        name = SafeName.device(try container.decode(String.self, forKey: .name))
         host = try container.decodeIfPresent(String.self, forKey: .host)
         connected = try container.decodeIfPresent(Bool.self, forKey: .connected) ?? true
     }

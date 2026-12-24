@@ -14,6 +14,8 @@ public enum PairingError: Error {
     case alreadyPaired
     /// The other device refused: wrong code, number not confirmed there, or cancelled (401).
     case rejected
+    /// The device that answered is not the one the user chose, or is this device.
+    case wrongDevice
     /// The other device's user did not confirm the number within 60 s (408).
     case timedOut
     /// There is no pairing waiting for this device's confirmation.

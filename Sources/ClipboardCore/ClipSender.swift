@@ -12,7 +12,7 @@ public struct Peer: Equatable, Hashable, Sendable {
 
     public init(id: UUID, name: String, host: String, port: UInt16, protocolVersion: Int = ClipEnvelope.currentVersion) {
         self.id = id
-        self.name = name
+        self.name = SafeName.device(name)
         self.host = host
         self.port = port
         self.protocolVersion = protocolVersion

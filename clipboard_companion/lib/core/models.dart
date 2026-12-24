@@ -1,8 +1,17 @@
 import 'dart:convert';
 
+import 'safe_name.dart';
+
 enum ClipType { text, image }
 
 String canonicalDeviceId(String id) => id.trim().toLowerCase();
+
+final _deviceIdPattern = RegExp(r'^[a-z0-9-]{1,64}$');
+
+/// Whether [canonicalId] is a plain identifier. Ids from other devices become
+/// part of stored key names, so anything else is refused when pairing.
+bool isValidDeviceId(String canonicalId) =>
+    _deviceIdPattern.hasMatch(canonicalId);
 
 class ClipPayload {
   final String id;
@@ -112,11 +121,12 @@ class Peer {
 
   Peer({
     required String id,
-    required this.name,
+    required String name,
     required this.host,
     required this.port,
     this.protocolVersion = wireProtocolVersion,
-  }) : id = canonicalDeviceId(id);
+  }) : id = canonicalDeviceId(id),
+       name = SafeName.device(name);
 
   /// The peer speaks an older wire protocol: list it, but never send to it.
   bool get needsUpdate => protocolVersion < wireProtocolVersion;
@@ -149,10 +159,11 @@ class PairedDevice {
 
   PairedDevice({
     required String id,
-    required this.name,
+    required String name,
     this.host,
     this.connected = true,
-  }) : id = canonicalDeviceId(id);
+  }) : id = canonicalDeviceId(id),
+       name = SafeName.device(name);
 
   Map<String, dynamic> toJson() {
     return {

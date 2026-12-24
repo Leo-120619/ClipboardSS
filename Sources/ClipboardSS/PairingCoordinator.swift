@@ -192,7 +192,12 @@ public final class PairingCoordinator: ObservableObject {
         commitmentBase64: String,
         remoteHost: String
     ) async throws -> Data {
+        let initiatorName = SafeName.device(initiatorName)
         logToFile("PairingCoordinator: handlePairStartRequest from \(initiatorName) (\(initiatorId.uuidString))")
+        guard initiatorId != identity.id else {
+            logToFile("PairingCoordinator: Rejecting pair start carrying this device's own id")
+            throw PairingError.wrongDevice
+        }
         guard activeHostCode() != nil else {
             logToFile("PairingCoordinator: Rejecting pair start because this device is not hosting")
             throw PairingError.notHosting
@@ -385,6 +390,7 @@ public final class PairingCoordinator: ObservableObject {
     public func startPairing(with peer: Peer, code: String) async throws -> PairingComparison {
         logToFile("PairingCoordinator: startPairing with peer \(peer.name) (\(peer.id.uuidString)) host=\(peer.host) port=\(peer.port)")
         cancelPairing()
+        guard peer.id != identity.id else { throw PairingError.wrongDevice }
         isPairing = true
         defer { isPairing = false }
 
@@ -407,6 +413,13 @@ public final class PairingCoordinator: ObservableObject {
         }
         struct PairStartResp: Decodable { let deviceId: UUID; let deviceName: String; let ephemeralPublicKey: String }
         let target = try JSONDecoder().decode(PairStartResp.self, from: startResponse.body)
+        // The answer names the device the key is stored under. If it is not the one the user chose,
+        // going on could replace another device's pairing.
+        guard target.deviceId == peer.id else {
+            logToFile("PairingCoordinator: /v1/pair/start was answered by another device")
+            throw PairingError.wrongDevice
+        }
+        let targetName = SafeName.device(target.deviceName)
         guard let targetPublicKey = Data(base64Encoded: target.ephemeralPublicKey) else {
             throw PairingError.invalidPublicKey
         }
@@ -431,8 +444,8 @@ public final class PairingCoordinator: ObservableObject {
             isInitiator: true,
             code: code
         )
-        pendingJoin = PendingJoin(peer: peer, targetId: target.deviceId, targetName: target.deviceName, pairKey: pairKey)
-        let comparison = PairingComparison(deviceName: target.deviceName, confirmCode: confirmCode, localConfirmed: false)
+        pendingJoin = PendingJoin(peer: peer, targetId: target.deviceId, targetName: targetName, pairKey: pairKey)
+        let comparison = PairingComparison(deviceName: targetName, confirmCode: confirmCode, localConfirmed: false)
         joinComparison = comparison
         return comparison
     }

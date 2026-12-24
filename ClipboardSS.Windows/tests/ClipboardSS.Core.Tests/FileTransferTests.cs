@@ -54,6 +54,38 @@ public sealed class FileTransferTests
     }
 
     [Fact]
+    public async Task DisguisedFileNameIsCleanedOnScreenAndOnDisk()
+    {
+        using var temp = new TemporaryDirectory();
+        // A folder already has the cleaned name: the file must not land in it or fail.
+        Directory.CreateDirectory(Path.Combine(temp.Path, "downloads", "invoicefdp.exe"));
+        using var receiver = NewReceiver(temp);
+        var names = new List<string>();
+        receiver.TransferChanged += progress => names.Add(progress.FileName);
+        var bytes = new byte[] { 1, 2, 3 };
+        var offer = Offer("name", bytes.Length, ContentHasherFor(bytes)) with { FileName = "../x/invoice\u202Efdp.exe" };
+
+        await receiver.OfferAsync(offer, new byte[32], Peer);
+        await receiver.ChunkAsync("name", 0, FileTransferCrypto.SealChunk(FileTransferCrypto.DeriveFileKey(new byte[32], "name"), 0, bytes));
+        var finish = await receiver.FinishAsync("name", Peer);
+
+        Assert.Equal(200, finish.StatusCode);
+        Assert.Equal(Path.Combine(temp.Path, "downloads", "invoicefdp (2).exe"), finish.SavedPath);
+        Assert.Equal(["invoicefdp.exe"], names.Distinct());
+    }
+
+    [Fact]
+    public void PartialFilesFromAnEarlierRunAreRemovedAtLaunch()
+    {
+        using var temp = new TemporaryDirectory();
+        var parts = Directory.CreateDirectory(Path.Combine(temp.Path, "parts")).FullName;
+        File.WriteAllText(Path.Combine(parts, "old.part"), "x");
+        File.WriteAllText(Path.Combine(parts, "keep.txt"), "x");
+        using var receiver = NewReceiver(temp);
+        Assert.Equal(["keep.txt"], Directory.GetFiles(parts).Select(Path.GetFileName));
+    }
+
+    [Fact]
     public async Task ReceiverAcceptsOutOfOrderChunksAndGarbageCollectsIdleSessions()
     {
         using var temp = new TemporaryDirectory();
@@ -341,7 +373,7 @@ public sealed class FileTransferTests
     [InlineData(":::", "file")]
     [InlineData("", "file")]
     public void SafeFileNameStripsStreamsAndReservedDeviceNames(string offered, string expected) =>
-        Assert.Equal(expected, FileReceiver.SafeFileName(offered));
+        Assert.Equal(expected, SafeName.File(offered));
 
     [Fact]
     public async Task ReceivedFileWithReservedOrStreamNameIsSavedUnderASafeName()

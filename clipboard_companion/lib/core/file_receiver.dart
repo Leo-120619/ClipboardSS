@@ -10,6 +10,7 @@ import 'file_transfer_models.dart';
 import 'models.dart';
 import 'paired_device_store.dart';
 import 'replay_guard.dart';
+import 'safe_name.dart';
 import 'volume_free_space.dart';
 
 /// UI-facing event emitted as a transfer progresses on the receiving side.
@@ -45,6 +46,9 @@ enum _WriteOutcome { written, alreadyReceived, failed }
 
 class _Session {
   final FileOfferPayload offer;
+
+  /// The offered name, cleaned: shown while receiving and used to save the file.
+  final String fileName;
   final String sourceDeviceId;
   final SecretKey fileKey;
   final File tempFile;
@@ -65,6 +69,7 @@ class _Session {
 
   _Session({
     required this.offer,
+    required this.fileName,
     required this.sourceDeviceId,
     required this.fileKey,
     required this.tempFile,
@@ -128,7 +133,22 @@ class FileReceiver {
        freeSpaceProvider =
            freeSpaceProvider ?? (() => volumeFreeSpace(transfersDirectory)),
        chunkWriter = chunkWriter ?? _defaultChunkWriter,
-       fileHasher = fileHasher ?? _defaultFileHasher;
+       fileHasher = fileHasher ?? _defaultFileHasher {
+    _removeLeftoverParts();
+  }
+
+  /// Sessions live in memory, so a partial file from an earlier run can never
+  /// be finished.
+  void _removeLeftoverParts() {
+    try {
+      if (!transfersDirectory.existsSync()) return;
+      for (final entry in transfersDirectory.listSync()) {
+        if (entry is File && entry.path.endsWith('.part')) entry.deleteSync();
+      }
+    } on FileSystemException {
+      // Best effort: it only frees space.
+    }
+  }
 
   static Future<String> _defaultFileHasher(String path) =>
       Isolate.run(() => ContentHasher.fileHashOfFile(File(path)));
@@ -246,8 +266,10 @@ class FileReceiver {
         key,
         offer.transferId,
       );
+      final fileName = SafeName.file(offer.fileName);
       _sessions[offer.transferId] = _Session(
         offer: offer,
+        fileName: fileName,
         sourceDeviceId: source,
         fileKey: fileKey,
         tempFile: tempFile,
@@ -259,7 +281,7 @@ class FileReceiver {
         FileTransferReceiveEvent(
           'started',
           offer.transferId,
-          fileName: offer.fileName,
+          fileName: fileName,
           total: offer.chunkCount,
         ),
       );
@@ -592,18 +614,30 @@ class FileReceiver {
   Future<File> _finalize(_Session session) async {
     final dir = destinationProvider();
     await dir.create(recursive: true);
-    final safeName = _basename(session.offer.fileName);
-    final destination = _uniqueDestination(
-      dir,
-      safeName.isEmpty ? 'download' : safeName,
-    );
+    final destination = _uniqueDestination(dir, session.fileName);
+    File saved;
     try {
-      return await session.tempFile.rename(destination.path);
+      saved = await session.tempFile.rename(destination.path);
     } catch (_) {
       // Cross-volume fallback.
-      final copied = await session.tempFile.copy(destination.path);
+      saved = await session.tempFile.copy(destination.path);
       await session.tempFile.delete();
-      return copied;
+    }
+    await _markAsDownloaded(saved);
+    return saved;
+  }
+
+  /// Tags a received file as coming from another computer, as browsers do, so
+  /// SmartScreen and Office treat it as untrusted. NTFS only and best effort: a
+  /// failure (FAT32, network share) never fails the transfer.
+  static Future<void> _markAsDownloaded(File file) async {
+    if (!Platform.isWindows) return;
+    try {
+      await File(
+        '${file.path}:Zone.Identifier',
+      ).writeAsString('[ZoneTransfer]\r\nZoneId=3\r\n');
+    } on FileSystemException {
+      // See above.
     }
   }
 
@@ -624,17 +658,22 @@ class FileReceiver {
 
   File _uniqueDestination(Directory dir, String fileName) {
     final candidate = File('${dir.path}/$fileName');
-    if (!candidate.existsSync()) return candidate;
+    if (!_isTaken(candidate)) return candidate;
     final dot = fileName.lastIndexOf('.');
     final base = dot > 0 ? fileName.substring(0, dot) : fileName;
     final ext = dot > 0 ? fileName.substring(dot) : '';
     var i = 1;
     while (true) {
       final url = File('${dir.path}/$base ($i)$ext');
-      if (!url.existsSync()) return url;
+      if (!_isTaken(url)) return url;
       i++;
     }
   }
+
+  /// A folder counts too: `File.existsSync` is false for one.
+  static bool _isTaken(File file) =>
+      FileSystemEntity.typeSync(file.path, followLinks: false) !=
+      FileSystemEntityType.notFound;
 
   String _basename(String path) => path.split('/').last.split('\\').last;
 

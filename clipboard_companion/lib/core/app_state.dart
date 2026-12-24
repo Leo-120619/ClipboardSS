@@ -774,6 +774,8 @@ class AppState extends ChangeNotifier {
 
   static String joinErrorMessage(Object error) => switch (error) {
     PairingAlreadyPairedException() => alreadyPairedMessage,
+    PairingWrongDeviceException() =>
+      'A different device answered. Scan again, then choose the device from the list.',
     PairingTimedOutException() =>
       'The other device did not confirm in time. Show a new code and try again.',
     PairingNotAcceptedException() =>

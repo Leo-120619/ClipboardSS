@@ -523,6 +523,96 @@ void main() {
     expect(h.hostingChanges, greaterThan(beforeExpiry));
   });
 
+  test('replyFromAnotherDeviceIsRefusedBeforeRevealing', () async {
+    // The chosen device answers with the id of one that is already paired: going
+    // on would replace that device's key and address.
+    final store = await _newStore();
+    await store.addDevice(
+      PairedDevice(id: _initiatorB, name: 'Mac', host: '10.0.0.7'),
+      SecretKey(List<int>.filled(32, 7)),
+    );
+    for (final claimedId in [_initiatorB, _initiatorA]) {
+      final paths = <String>[];
+      final targetSession = PairingSession();
+      await targetSession.init();
+      final coordinator = PairingCoordinator(
+        identity: DeviceIdentity(id: _initiatorA, name: 'Phone'),
+        pairedStore: store,
+        client: MockClient((request) async {
+          paths.add(request.url.path);
+          return http.Response(
+            jsonEncode({
+              'deviceId': claimedId,
+              'deviceName': 'New tablet',
+              'ephemeralPublicKey': base64Encode(
+                targetSession.ephemeralPublicKey,
+              ),
+            }),
+            200,
+          );
+        }),
+      );
+
+      await expectLater(
+        coordinator.startPairing(_targetPeer, '123456'),
+        throwsA(isA<PairingWrongDeviceException>()),
+      );
+      expect(paths, ['/v1/pair/start']);
+      expect(coordinator.joinComparison, isNull);
+    }
+    expect(store.devices.single.host, '10.0.0.7');
+    expect(
+      await (await store.getKey(_initiatorB))!.extractBytes(),
+      List<int>.filled(32, 7),
+    );
+  });
+
+  test('pairingWithThisDeviceItselfIsRefusedOnBothSides', () async {
+    final h = await _Harness.create();
+    h.coordinator.startHosting();
+    await expectLater(
+      h.startWithoutReveal(_targetId),
+      throwsA(isA<PairingRejectedException>()),
+    );
+    // The code is still good for a real device.
+    expect(h.coordinator.hostCode, isNotNull);
+
+    final (target, _, loopback) = await _pair();
+    final itself = await _Harness.create(client: loopback.client);
+    target.coordinator.startHosting();
+    await expectLater(
+      itself.coordinator.startPairing(_targetPeer, '123456'),
+      throwsA(isA<PairingWrongDeviceException>()),
+    );
+    expect(loopback.requests, isEmpty);
+  });
+
+  test('deviceIdsThatAreNotIdentifiersAreRefused', () async {
+    final h = await _Harness.create();
+    h.coordinator.startHosting();
+    for (final id in ['', 'a b', '../x', 'x' * 65]) {
+      await expectLater(
+        h.startWithoutReveal(id),
+        throwsA(isA<PairingRejectedException>()),
+        reason: jsonEncode(id),
+      );
+    }
+    expect(h.coordinator.hostCode, isNotNull);
+  });
+
+  test('namesFromTheOtherDeviceAreCleaned', () async {
+    final (target, initiator, _) = await _pair();
+    final spoofed = await _Harness.create(
+      id: _initiatorA,
+      name: 'Laptop\n\u202Egnp',
+      client: _Loopback(target).client,
+      store: initiator.pairedStore,
+    );
+    final code = target.coordinator.startHosting();
+    await spoofed.coordinator.startPairing(_targetPeer, code);
+    expect(target.coordinator.hostComparison!.deviceName, 'Laptop gnp');
+  });
+
   test('initiatorSurfacesAlreadyPairedConflict', () async {
     final store = await _newStore();
     final targetSession = PairingSession();

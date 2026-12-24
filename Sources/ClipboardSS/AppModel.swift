@@ -618,6 +618,7 @@ final class AppModel: ObservableObject {
     static func joinErrorMessage(_ error: Error) -> String {
         switch error {
         case PairingError.alreadyPaired: alreadyPairedMessage
+        case PairingError.wrongDevice: "A different device answered. Scan again, then choose the device from the list."
         case PairingError.timedOut: "The other device did not confirm in time. Show a new code and try again."
         case PairingError.rejected: "The other device did not accept. Check the code, or show a new one, and try again."
         default: "Could not reach that device. Make sure it is showing a code on the same Wi-Fi."

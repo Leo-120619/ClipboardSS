@@ -136,6 +136,37 @@ struct FileReceiverTests {
         return String(decoding: buffer, as: UTF8.self)
     }
 
+    @Test("a disguised file name is cleaned on disk")
+    func disguisedFileNameIsCleaned() async throws {
+        let fixture = try await makeFixture()
+        // A folder already has the cleaned name: the file must not land in it or fail.
+        try FileManager.default.createDirectory(
+            at: fixture.destinationDir.appendingPathComponent("invoicefdp.exe"),
+            withIntermediateDirectories: true
+        )
+        let data = Data((0..<6).map { UInt8($0) })
+        let (offer, chunks, id) = try makeTransfer(fixture, data: data, chunkSize: 4, fileName: "../x/invoice\u{202E}fdp.exe")
+        _ = await fixture.receiver.handleOffer(envelope: offer)
+        for (i, chunk) in chunks.enumerated() {
+            _ = await fixture.receiver.handleChunk(transferId: id, chunkIndex: i, body: chunk)
+        }
+        let finish = try sealedEnvelope(FileFinishPayload(transferId: id), purpose: .fileFinish, sourceDeviceId: fixture.peerId, recipientDeviceId: fixture.localId, key: fixture.key)
+        #expect(await fixture.receiver.handleFinish(envelope: finish).statusCode == 200)
+        #expect(try Data(contentsOf: fixture.destinationDir.appendingPathComponent("invoicefdp (1).exe")) == data)
+    }
+
+    @Test("partial files from an earlier run are removed at launch")
+    func leftoverPartsAreRemoved() async throws {
+        let fixture = try await makeFixture()
+        let transfers = fixture.transfersDir.appendingPathComponent("earlier-run")
+        try FileManager.default.createDirectory(at: transfers, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: transfers.appendingPathComponent("old.part"))
+        try Data("x".utf8).write(to: transfers.appendingPathComponent("keep.txt"))
+        let destination = fixture.destinationDir
+        _ = FileReceiver(pairedStore: fixture.store, localDeviceId: fixture.localId, transfersDirectory: transfers, destinationProvider: { destination })
+        #expect(try FileManager.default.contentsOfDirectory(atPath: transfers.path) == ["keep.txt"])
+    }
+
     @Test("out-of-order chunks still complete")
     func outOfOrder() async throws {
         let fixture = try await makeFixture()

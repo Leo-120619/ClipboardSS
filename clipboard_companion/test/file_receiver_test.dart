@@ -60,6 +60,51 @@ void main() {
     expect(await File('${destDir.path}/file.bin').readAsBytes(), data);
   });
 
+  test('a disguised file name is cleaned on screen and on disk', () async {
+    final (receiver, destDir, _) = await makeReceiver();
+    final started = receiver.events.firstWhere((e) => e.type == 'started');
+    // A folder already has the cleaned name: the file must not land in it or fail.
+    Directory('${destDir.path}/invoicefdp.exe').createSync();
+    final t = await prepareTransfer(
+      data: data,
+      chunkSize: 4,
+      peerId: peerId,
+      key: key,
+      fileName: '../x/invoice\u202Efdp.exe',
+    );
+    await receiver.handleOffer(t.offer);
+    for (var i = 0; i < t.chunks.length; i++) {
+      await receiver.handleChunk(t.transferId, i, t.chunks[i]);
+    }
+    final finish = await sealControl(
+      FileFinishPayload(t.transferId).toJson(),
+      peerId,
+      key,
+      purpose: EnvelopePurpose.fileFinish,
+    );
+    expect((await receiver.handleFinish(finish)).statusCode, 200);
+
+    expect((await started).fileName, 'invoicefdp.exe');
+    expect(
+      await File('${destDir.path}/invoicefdp (1).exe').readAsBytes(),
+      data,
+    );
+  });
+
+  test('partial files from an earlier run are removed at launch', () async {
+    final transfers = makeTempDir('transfers');
+    final leftover = File('${transfers.path}/old.part')..writeAsStringSync('x');
+    final other = File('${transfers.path}/keep.txt')..writeAsStringSync('x');
+    FileReceiver(
+      pairedStore: await makePairedStore(peerId, key),
+      localDeviceId: receiverId,
+      transfersDirectory: transfers,
+      destinationProvider: () => transfers,
+    );
+    expect(leftover.existsSync(), isFalse);
+    expect(other.existsSync(), isTrue);
+  });
+
   test('out-of-order chunks still complete', () async {
     final (receiver, destDir, _) = await makeReceiver();
     final t = await prepareTransfer(

@@ -297,6 +297,53 @@ public sealed class PairingCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task ReplyFromAnotherDeviceIsRefusedBeforeRevealing()
+    {
+        // The chosen device answers with the id of one that is already paired: going on would
+        // replace that device's key and address.
+        var store = NewStore("initiator");
+        var key = Enumerable.Repeat((byte)7, 32).ToArray();
+        store.AddDevice(new PairedDevice(InitiatorB, "Mac", "10.0.0.7"), key);
+        foreach (var claimedId in new[] { InitiatorB, InitiatorA })
+        {
+            var body = JsonSerializer.SerializeToUtf8Bytes(
+                new PairStartResponse(claimedId, "New tablet", Convert.ToBase64String(new PairingSession().EphemeralPublicKey)),
+                WireJson.Options);
+            // One scripted answer: a second request would throw.
+            var transport = new ScriptedPeerTransport(HttpCodec.EncodeResponse(
+                new HttpResponse(200, new Dictionary<string, string> { ["Content-Type"] = "application/json" }, body)));
+            var initiator = new PairingCoordinator(new DeviceIdentity(InitiatorA, "Laptop"), store, transport, () => _now);
+
+            await Assert.ThrowsAsync<PairingWrongDeviceException>(() => initiator.StartPairingAsync(TargetPeer, "123456", Token));
+            Assert.Null(initiator.JoinComparison);
+        }
+        Assert.Equal("10.0.0.7", Assert.Single(store.Devices).Host);
+        Assert.Equal(key, store.GetKey(InitiatorB));
+    }
+
+    [Fact]
+    public async Task PairingWithThisDeviceItselfIsRefusedOnBothSides()
+    {
+        _coordinator.StartHosting();
+        await Assert.ThrowsAsync<PairingRejectedException>(() => StartWithoutRevealAsync(_identity.Id));
+        // The code is still good for a real device.
+        Assert.NotNull(_coordinator.HostCode);
+
+        await Assert.ThrowsAsync<PairingWrongDeviceException>(() => _coordinator.StartPairingAsync(TargetPeer, "123456", Token));
+    }
+
+    [Fact]
+    public async Task NamesFromTheOtherDeviceAreCleaned()
+    {
+        var loopback = new LoopbackPeerTransport(new ClipServerRouter(_identity, new CoordinatorBackend(_coordinator)));
+        var initiator = new PairingCoordinator(
+            new DeviceIdentity(InitiatorA, "Laptop\n\u202Egnp"), NewStore("initiator"), loopback, () => _now);
+
+        await initiator.StartPairingAsync(TargetPeer, _coordinator.StartHosting(), Token);
+        Assert.Equal("Laptop gnp", _coordinator.HostComparison!.DeviceName);
+    }
+
+    [Fact]
     public async Task InitiatorSurfacesAlreadyPairedConflict()
     {
         var target = new DeviceIdentity(Guid.NewGuid(), "Mac");

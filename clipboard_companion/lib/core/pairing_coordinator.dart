@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'models.dart';
 import 'paired_device_store.dart';
 import 'crypto_utils.dart';
+import 'safe_name.dart';
 
 /// Result of a `/v1/pair/reveal` request on the hosting (target) side.
 enum PairRevealOutcome {
@@ -66,6 +67,12 @@ class PairingRejectedException implements Exception {
 class PairingAlreadyPairedException implements Exception {
   @override
   String toString() => 'PairingAlreadyPairedException';
+}
+
+/// The device that answered is not the one the user chose, or is this device.
+class PairingWrongDeviceException implements Exception {
+  @override
+  String toString() => 'PairingWrongDeviceException';
 }
 
 /// The other device refused (403 / 401 / 400): wrong code, numbers not
@@ -233,6 +240,10 @@ class PairingCoordinator {
   ) async {
     final canonicalInitiatorId = canonicalDeviceId(initiatorId);
     _ensureCanStart(canonicalInitiatorId);
+    if (!isValidDeviceId(canonicalInitiatorId) ||
+        canonicalInitiatorId == identity.id) {
+      throw PairingRejectedException('invalid device id');
+    }
     final List<int> commitment;
     try {
       commitment = base64Decode(commitmentBase64);
@@ -254,7 +265,7 @@ class PairingCoordinator {
     _ensureCanStart(canonicalInitiatorId);
     _pending = _PendingInitiator(
       id: canonicalInitiatorId,
-      name: initiatorName,
+      name: SafeName.device(initiatorName),
       host: remoteHost.isEmpty ? null : remoteHost,
       commitment: commitment,
       session: session,
@@ -425,6 +436,7 @@ class PairingCoordinator {
   /// [confirmPairing] succeeds.
   Future<PairingComparison> startPairing(Peer peer, String code) async {
     unawaited(cancelPairing());
+    if (peer.id == identity.id) throw PairingWrongDeviceException();
     final session = PairingSession();
     await session.init();
     final salt = PairingSession.randomSalt();
@@ -442,7 +454,10 @@ class PairingCoordinator {
 
     final respJson = jsonDecode(startResponse.body);
     final targetId = canonicalDeviceId(respJson['deviceId'] as String);
-    final targetName = respJson['deviceName'] as String;
+    // The answer names the device the key is stored under. If it is not the one
+    // the user chose, going on could replace another device's pairing.
+    if (targetId != peer.id) throw PairingWrongDeviceException();
+    final targetName = SafeName.device(respJson['deviceName'] as String);
     final targetPubKey = base64Decode(respJson['ephemeralPublicKey'] as String);
 
     final revealResponse = await _post(peer, '/v1/pair/reveal', {

@@ -58,6 +58,8 @@ public enum FileTransferReceiveEvent: Sendable, Equatable {
 public actor FileReceiver {
     private struct Session {
         let offer: FileOfferPayload
+        /// The offered name, cleaned: shown while receiving and used to save the file.
+        let fileName: String
         let sourceDeviceId: UUID
         let fileKey: SymmetricKey
         let tempURL: URL
@@ -109,6 +111,15 @@ public actor FileReceiver {
         self.now = now
         self.idleTimeout = idleTimeout
         self.onEvent = onEvent
+        Self.removeLeftoverParts(in: transfersDirectory)
+    }
+
+    /// Sessions live in memory, so a partial file from an earlier run can never be finished.
+    private static func removeLeftoverParts(in directory: URL) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "part" {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     public static let defaultChunkWriter: @Sendable (FileHandle, UInt64, Data) throws -> Void = { handle, offset, data in
@@ -175,8 +186,10 @@ public actor FileReceiver {
             let handle = try FileHandle(forWritingTo: tempURL)
 
             let fileKey = FileTransferCrypto.deriveFileKey(pairKey: key, transferId: offer.transferId)
+            let fileName = SafeName.file(offer.fileName)
             sessions[offer.transferId] = Session(
                 offer: offer,
+                fileName: fileName,
                 sourceDeviceId: envelope.sourceDeviceId,
                 fileKey: fileKey,
                 tempURL: tempURL,
@@ -185,7 +198,7 @@ public actor FileReceiver {
                 lastActivity: now()
             )
             cancelledTransferIds[offer.transferId] = nil
-            emit(.started(transferId: offer.transferId, fileName: offer.fileName, chunkCount: offer.chunkCount))
+            emit(.started(transferId: offer.transferId, fileName: fileName, chunkCount: offer.chunkCount))
             return .json(200, ["status": "ready"])
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
@@ -349,8 +362,7 @@ public actor FileReceiver {
     private func finalize(session: Session) throws -> URL {
         let destinationDir = destinationProvider()
         try FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
-        let safeName = (session.offer.fileName as NSString).lastPathComponent
-        let destination = Self.uniqueDestination(directory: destinationDir, fileName: safeName.isEmpty ? "download" : safeName)
+        let destination = Self.uniqueDestination(directory: destinationDir, fileName: session.fileName)
         // Quarantined before the move, so the file is never visible at its destination without it.
         do {
             try Self.applyQuarantine(to: session.tempURL, now: now())

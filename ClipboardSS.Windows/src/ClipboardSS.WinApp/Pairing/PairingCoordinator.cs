@@ -16,6 +16,10 @@ public sealed class PairingRejectedException(string message) : InvalidOperationE
 public sealed class PairingAlreadyPairedException()
     : InvalidOperationException("Remove the existing pairing on the other device first");
 
+/// <summary>The device that answered is not the one the user chose, or is this device.</summary>
+public sealed class PairingWrongDeviceException()
+    : InvalidOperationException("A different device answered. Scan again, then choose the device from the list.");
+
 /// <summary>The other device refused (403 / 401 / 400): wrong code, numbers not confirmed there, or cancelled.</summary>
 public sealed class PairingNotAcceptedException(int statusCode)
     : InvalidOperationException("The other device did not accept. Check the code, or show a new one, and try again.")
@@ -161,6 +165,7 @@ public sealed class PairingCoordinator(
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (request.DeviceId == Identity.Id) throw new PairingRejectedException("The request carries this device's own id.");
         byte[] commitment;
         try
         {
@@ -188,7 +193,7 @@ public sealed class PairingCoordinator(
             }
             else if (code is not null)
             {
-                _pending = new PendingInitiator(request.DeviceId, request.DeviceName, remoteHost, commitment, session);
+                _pending = new PendingInitiator(request.DeviceId, SafeName.Device(request.DeviceName), remoteHost, commitment, session);
             }
         }
         if (ended || secondStart) RaiseHostingChanged();
@@ -370,6 +375,8 @@ public sealed class PairingCoordinator(
             throw new ArgumentException("Enter a 6-digit pairing code.", nameof(code));
         }
 
+        if (peer.Id == Identity.Id) throw new PairingWrongDeviceException();
+
         _ = CancelPairingAsync();
         IsPairing = true;
         try
@@ -387,6 +394,10 @@ public sealed class PairingCoordinator(
             if (start.StatusCode != 200) throw new PairingNotAcceptedException(start.StatusCode);
             var response = JsonSerializer.Deserialize<PairStartResponse>(start.Body, WireJson.Options)
                 ?? throw new JsonException("Pairing endpoint /v1/pair/start returned an empty body.");
+            // The answer names the device the key is stored under. If it is not the one the user chose,
+            // going on could replace another device's pairing.
+            if (response.DeviceId != peer.Id) throw new PairingWrongDeviceException();
+            var targetName = SafeName.Device(response.DeviceName);
 
             var reveal = await PostAsync(
                 peer,
@@ -399,10 +410,10 @@ public sealed class PairingCoordinator(
             if (reveal.StatusCode != 200) throw new PairingNotAcceptedException(reveal.StatusCode);
 
             var result = session.CompletePairing(Convert.FromBase64String(response.EphemeralPublicKey), true, code);
-            var comparison = new PairingComparison(response.DeviceName, result.ConfirmCode);
+            var comparison = new PairingComparison(targetName, result.ConfirmCode);
             lock (_gate)
             {
-                _pendingJoin = new PendingJoin(peer, response.DeviceId, response.DeviceName, result.PairKey, new CancellationTokenSource());
+                _pendingJoin = new PendingJoin(peer, response.DeviceId, targetName, result.PairKey, new CancellationTokenSource());
                 _joinComparison = comparison;
             }
             RaiseHostingChanged();

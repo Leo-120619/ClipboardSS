@@ -248,8 +248,11 @@ both users have confirmed.
    ```
    → `200 {"deviceId": "<uuid>", "deviceName": "<string>", "ephemeralPublicKey": "<base64>"}`
    (the target's X25519 public key).
-   → `403` when no code is active, the commitment is not 32 bytes, or a field is missing
+   → `403` when no code is active, the commitment is not 32 bytes, the `deviceId` is the
+   target's own (or, on Dart, not `^[a-z0-9-]{1,64}$`), or a field is missing
    (Dart answers `500` for other unexpected errors).
+   **The initiator stops here** unless the answer's `deviceId` is the one the user picked: the
+   key is stored under that id, so another id could replace an existing device's pairing.
    **One target key per code**: any second start for the same code (same deviceId or not)
    ends the code with `403`, so a code holder cannot re-roll the comparison number.
 2. **Initiator → target**: `POST /v1/pair/reveal`
@@ -300,6 +303,22 @@ Swift, Dart, and .NET MUST reproduce this byte-for-byte. Keys are the RFC 7748 �
 - → `proof` for initiatorId `550e8400-e29b-41d4-a716-446655440000`, targetId
   `4d967c79-47dc-4e1f-a3bd-d3160b082da7` (hex) =
   `b4bb2c3b5b26e686aba290b1e6469b756684cb6f131b355f106905140204c23b`
+
+## Names from other devices
+
+Device and file names are chosen by the other device, so each app cleans them before storing or
+showing them (`SafeName` in all three; the test vectors are shared):
+
+- **Both kinds** lose control characters, direction marks and overrides (`U+061C`, `U+200E`,
+  `U+200F`, `U+202A–202E`, `U+2066–2069`), and characters without width (`U+00AD`, `U+180E`,
+  `U+200B`, `U+2060–206F`, `U+FEFF`, `U+FFF9–FFFB`). `U+200C` and `U+200D` stay: emoji and several
+  scripts need them.
+- **Device names** also collapse whitespace (line breaks included) to single spaces, are cut to
+  64 characters, and become `Unknown device` when nothing visible is left.
+- **File names** also keep only the part after the last `/` or `\\`, turn each line break into a
+  space, are cut before the extension to 240 UTF-8 bytes, and become `file` when empty, `.` or
+  `..`. The Windows apps also remove `< > : " | ? *` and trailing dots and spaces, and put `_`
+  before reserved names (`CON`, `NUL.txt`).
 
 ## Clip synchronization
 
