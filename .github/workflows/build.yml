@@ -109,14 +109,19 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
-        with:
-          channel: stable
-          flutter-version: 3.44.1
+      # The Flutter action needs unzip, which the Windows runner lacks. Gradle does not know its newest Java.
+      - name: Get Flutter
+        shell: bash
+        run: |
+          git clone --quiet --depth 1 --branch 3.44.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$RUNNER_TEMP/flutter/bin"; else echo "$RUNNER_TEMP/flutter/bin"; fi >> "$GITHUB_PATH"
+          echo "JAVA_HOME=${JAVA_HOME_21_X64:-$JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
 
       - name: Build
         working-directory: clipboard_companion
-        run: flutter build ${{ matrix.target }} --debug
+        run: |
+          flutter --version
+          flutter build ${{ matrix.target }} --debug
 
       - name: Print pictures of the app
         if: ${{ matrix.target == 'windows' && !cancelled() }}
