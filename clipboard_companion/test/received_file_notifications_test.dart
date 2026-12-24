@@ -103,4 +103,11 @@ void main() {
       expect(notifications.transferIds, isEmpty);
     },
   );
+
+  test('Explorer gets a path it can read', () {
+    expect(explorerArguments(r'C:\Users\Ada\Documents/Received\my file.pdf'), [
+      '/select,',
+      r'C:\Users\Ada\Documents\Received\my file.pdf',
+    ]);
+  });
 }

@@ -554,6 +554,7 @@ void main() {
     >
     makeRobust({
       int freeSpace = 1 << 40,
+      Future<void> Function(File file, String fileName)? publish,
       Future<void> Function(RandomAccessFile, int, List<int>)? chunkWriter,
       Future<String> Function(String path)? fileHasher,
     }) async {
@@ -569,6 +570,7 @@ void main() {
         destinationProvider: () => dest,
         now: clock.now,
         freeSpaceProvider: () async => freeSpace,
+        publish: publish,
         chunkWriter: chunkWriter,
         fileHasher: fileHasher,
       );
@@ -768,6 +770,118 @@ void main() {
         200,
       );
     });
+
+    group('a file that is copied to its place', () {
+      test('needs its space twice', () async {
+        final r = await makeRobust(
+          freeSpace: FileTransferConstants.freeSpaceReserve + 1000,
+          publish: (_, _) async {},
+        );
+        Future<int> offer(int size) async =>
+            (await r.receiver.handleOffer(await offerOfSize(size))).statusCode;
+        expect(await offer(501), 400);
+        expect(await offer(300), 200);
+        expect(await offer(201), 400);
+        expect(await offer(200), 200);
+      });
+
+      Future<PreparedTransfer> received(FileReceiver receiver) async {
+        final t = await prepareTransfer(
+          data: data,
+          chunkSize: 4,
+          peerId: peerId,
+          key: key,
+        );
+        await receiver.handleOffer(t.offer);
+        for (var i = 0; i < t.chunks.length; i++) {
+          await receiver.handleChunk(t.transferId, i, t.chunks[i]);
+        }
+        return t;
+      }
+
+      test('is delivered once it is there', () async {
+        final published = <(String, List<int>)>[];
+        final copied = Completer<void>();
+        final r = await makeRobust(
+          publish: (file, name) async {
+            published.add((name, await file.readAsBytes()));
+            await copied.future;
+          },
+        );
+        final events = <String>[];
+        r.receiver.events.listen((e) => events.add('${e.type} ${e.path}'));
+        final t = await received(r.receiver);
+        await pumpEventQueue();
+        events.clear();
+        final finishing = r.receiver.handleFinish(
+          await finishFor(t.transferId),
+        );
+        while (published.isEmpty) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        await pumpEventQueue();
+        expect(events, isEmpty);
+        copied.complete();
+
+        expect((await finishing).statusCode, 200);
+        await pumpEventQueue();
+        expect(events, ['completed null']);
+        expect(published.single.$1, 'file.bin');
+        expect(published.single.$2, data);
+        expect(r.transfers.listSync(), isEmpty);
+        expect(r.dest.listSync(), isEmpty);
+      });
+
+      test('is not delivered when it cannot be copied', () async {
+        final r = await makeRobust(
+          publish: (_, _) async => throw const FileSystemException('full'),
+        );
+        final failed = r.receiver.events.firstWhere((e) => e.type == 'failed');
+        final t = await received(r.receiver);
+        final response = await r.receiver.handleFinish(
+          await finishFor(t.transferId),
+        );
+        expect((response.statusCode, statusOf(response)), (422, 'error'));
+        expect((await failed).transferId, t.transferId);
+        expect(r.transfers.listSync(), isEmpty);
+      });
+    });
+
+    test(
+      'files with the same name that finish together are both kept',
+      () async {
+        final r = await makeRobust();
+        Future<void> receive(List<int> content) async {
+          final t = await prepareTransfer(
+            data: content,
+            chunkSize: 4,
+            peerId: peerId,
+            key: key,
+          );
+          await r.receiver.handleOffer(t.offer);
+          await r.receiver.handleChunk(t.transferId, 0, t.chunks.single);
+          final response = await r.receiver.handleFinish(
+            await finishFor(t.transferId),
+          );
+          expect(response.statusCode, 200);
+        }
+
+        await IOOverrides.runZoned(
+          () => Future.wait([
+            receive([1]),
+            receive([2]),
+          ]),
+          createFile: (path) => _SlowToRename(Zone.root.run(() => File(path))),
+        );
+        expect(
+          {
+            for (final file in r.dest.listSync().cast<File>())
+              file.uri.pathSegments.last: file.lengthSync(),
+          },
+          {'file.bin': 1, 'file (1).bin': 1},
+        );
+      },
+    );
 
     test('a hash read failure at finish returns 422 error', () async {
       final r = await makeRobust();
@@ -1111,4 +1225,27 @@ void main() {
       },
     );
   });
+}
+
+/// A file on a busy disk.
+class _SlowToRename extends Fake implements File {
+  _SlowToRename(this._file);
+
+  final File _file;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) =>
+      _file.open(mode: mode);
+
+  @override
+  Future<bool> exists() => _file.exists();
+
+  @override
+  Future<File> rename(String newPath) async {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    return _file.rename(newPath);
+  }
 }

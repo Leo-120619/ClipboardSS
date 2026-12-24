@@ -276,19 +276,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
       // BuildContext across an async gap.
       final messenger = ScaffoldMessenger.of(context);
       try {
-        // The share brought the app back from the background; wait for the
-        // resume to re-probe devices before judging whether one is reachable.
-        await state.hasReachableDeviceOnceSettled();
+        final found = await state.findReachableDevice();
         if (!context.mounted) return;
-        if (state.reachablePairedDevices.isEmpty) {
+        if (!found) {
           messenger.showSnackBar(
-            SnackBar(
-              content: Text(
-                state.pairedStore.devices.isEmpty
-                    ? 'Add a device first, then share again.'
-                    : 'None of your devices could be reached. Open ClipboardSS on one, then share again.',
-              ),
-            ),
+            SnackBar(content: Text(state.noShareTargetMessage)),
           );
           await state.dismissPendingShare();
           return;
@@ -515,7 +507,9 @@ class _ThisDeviceCard extends StatelessWidget {
     }
     final files = Platform.isIOS
         ? 'Files you receive are in the Files app, under Clipboard Companion.'
-        : 'Files you receive are saved to Downloads.';
+        : Platform.isAndroid
+        ? 'Files you receive are saved to Downloads.'
+        : 'Files you receive are in Documents, in the folder Received.';
     return Platform.isAndroid || Platform.isIOS
         ? 'Syncs while this app is open. $files'
         : files;
@@ -551,6 +545,8 @@ class _RenameDialogState extends State<_RenameDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      // The keyboard leaves little room on a phone held sideways.
+      scrollable: true,
       title: const Text('Rename this device'),
       content: TextField(
         controller: _controller,

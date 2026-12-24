@@ -4,8 +4,10 @@ import 'package:clipboard_companion/core/app_state.dart';
 import 'package:clipboard_companion/core/device_activity.dart';
 import 'package:clipboard_companion/core/models.dart';
 import 'package:clipboard_companion/main.dart';
+import 'package:clipboard_companion/ui/devices_screen.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shelf/shelf.dart' show Response;
@@ -177,6 +179,44 @@ void main() {
     await tester.tap(find.text('Unpair'));
     await settle(tester);
     expect(find.text('No devices yet'), findsOneWidget);
+  });
+
+  testWidgets('a share is offered once, also while the Devices page is open', (
+    tester,
+  ) async {
+    const share = MethodChannel('clipboard_companion/incoming_share');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      share,
+      (_) async => null,
+    );
+    final state = await start(tester);
+    connect(state, DateTime.now());
+    void receive(String id) => state.stageIncomingShare({
+      'id': id,
+      'attachments': [
+        {'path': '/tmp/none', 'name': '$id.pdf', 'mimeType': '', 'size': 4},
+      ],
+    });
+
+    await openDevices(tester, state);
+    receive('one');
+    await settle(tester);
+    expect(find.text('Send one.pdf'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+    expect(find.text('Choose a device'), findsNothing);
+    expect(state.pendingShareBatch, isNull);
+    await tester.tap(find.byTooltip('Back'));
+    await settle(tester);
+    expect(find.byType(DevicesScreen), findsNothing);
+
+    // From the clip list, the page opens for it.
+    receive('two');
+    await settle(tester);
+    expect(find.text('Send two.pdf'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+    expect(find.byType(DevicesScreen), findsOneWidget);
   });
 
   testWidgets('says what became of a clip after the send sheet has closed', (

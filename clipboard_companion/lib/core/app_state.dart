@@ -316,17 +316,6 @@ bool shouldPromptForShareBatch({
     !promptVisible &&
     !handledBatchIds.contains(batch.id);
 
-/// Answers [isReachable] only after [settled] completes, so a check made right
-/// after the app returns to the foreground sees re-probed liveness, not the
-/// cleared state left by the pause.
-Future<bool> reachableOnceSettled({
-  required Future<void> Function() settled,
-  required bool Function() isReachable,
-}) async {
-  await settled();
-  return isReachable();
-}
-
 /// Outcome of sending one shared batch, so the UI can report partial failures.
 class ShareSendResult {
   final int sent;
@@ -674,12 +663,15 @@ class AppState extends ChangeNotifier {
 
       final tempDir = await getTemporaryDirectory();
       final transfersDir = Directory('${tempDir.path}/Transfers');
-      final destinationDir = await _resolveDestinationDir();
+      final destinationDir = Platform.isAndroid
+          ? transfersDir
+          : await _resolveDestinationDir();
       final nextFileReceiver = FileReceiver(
         pairedStore: pairedStore,
         localDeviceId: identity.id,
         transfersDirectory: transfersDir,
         destinationProvider: () => destinationDir,
+        publish: Platform.isAndroid ? _publishToDownloads : null,
         replayGuard: _replayGuard,
       );
 
@@ -720,6 +712,8 @@ class AppState extends ChangeNotifier {
         (_) => fileReceiver.garbageCollect(),
       );
       _coreNetworkingStarted = true;
+    } else {
+      await clipServer.ensureAnswering();
     }
 
     await _startDiscovery();
@@ -741,8 +735,13 @@ class AppState extends ChangeNotifier {
     _discoveryRunning = true;
   }
 
-  /// Puts [clip] on top of the list. The oldest ones make room for it.
+  /// Puts [clip] on top of the list, in place of the same content further down. The
+  /// oldest ones make room for it.
   void _addClip(ClipPayload clip) {
+    clips.removeWhere(
+      (listed) =>
+          listed.id == clip.id || listed.contentHash == clip.contentHash,
+    );
     clips.insert(0, clip);
     var characters = clip.characters;
     for (var i = 1; i < clips.length; i++) {
@@ -760,9 +759,10 @@ class AppState extends ChangeNotifier {
     String sourceDeviceId,
     DateTime sentAt,
   ) {
-    _addClip(payload);
-    _lastClips[canonicalDeviceId(sourceDeviceId)] = payload.contentHash;
     final now = _now();
+    // It is new here, however long ago it was copied there.
+    _addClip(payload.copyWith(createdAt: now));
+    _lastClips[canonicalDeviceId(sourceDeviceId)] = payload.contentHash;
     activity.add(
       _clipActivity(
         payload,
@@ -919,7 +919,10 @@ class AppState extends ChangeNotifier {
     pairedStore.syncPaused = paused;
     notifyListeners();
     if (paused) await _endTransfers();
-    await _enqueueNetworkTransition(paused ? _stopDiscovery : _startDiscovery);
+    // Ending the transfers takes a moment: sync may have been turned on again since.
+    await _enqueueNetworkTransition(
+      () => _syncPaused ? _stopDiscovery() : _startDiscovery(),
+    );
     notifyListeners();
   }
 
@@ -1293,18 +1296,39 @@ class AppState extends ChangeNotifier {
     await _startupLivenessProbe;
   });
 
-  /// Completes once a pending resume has restarted sync and re-probed device
-  /// liveness (immediately if the app was not paused).
-  Future<void> whenResumeSettled() => _resumeGate.settled();
+  /// Completes once sync has started, or resumed, and asked every device whether it
+  /// is there: until then none looks reachable.
+  Future<void> whenResumeSettled() async {
+    await _resumeGate.settled();
+    await _startupLivenessProbe;
+  }
 
-  /// Whether any paired device is reachable, asked only after a pending resume
-  /// has re-probed them. A share from another app always arrives while this app
-  /// was backgrounded, when liveness is cleared; checking at once would report
-  /// every device offline and drop the share.
-  Future<bool> hasReachableDeviceOnceSettled() => reachableOnceSettled(
-    settled: whenResumeSettled,
-    isReachable: () => reachablePairedDevices.isNotEmpty,
-  );
+  /// Whether a device can be sent to, for a share from another app. Such a share
+  /// starts this app or brings it back, so the devices are asked first. One that was
+  /// too slow to answer, or has a new address, is looked for before giving up.
+  Future<bool> findReachableDevice() async {
+    await whenResumeSettled();
+    if (reachablePairedDevices.isNotEmpty || _syncPaused) {
+      return reachablePairedDevices.isNotEmpty;
+    }
+    await Future.wait([
+      for (final device in pairedStore.devices)
+        if (device.connected) checkDevice(device.id),
+    ]);
+    return reachablePairedDevices.isNotEmpty;
+  }
+
+  /// Why [findReachableDevice] found none.
+  String get noShareTargetMessage {
+    if (pairedStore.devices.isEmpty) {
+      return 'Add a device first, then share again.';
+    }
+    if (_syncPaused) return 'Sync is paused. Resume it, then share again.';
+    if (pairedStore.devices.every((device) => !device.connected)) {
+      return 'Your devices are paused. Resume one, then share again.';
+    }
+    return 'None of your devices could be reached. Open ClipboardSS on one, then share again.';
+  }
 
   /// Adds a clip this device sends to the local history, unless it is already
   /// there (re-sending an existing clip).
@@ -1355,6 +1379,8 @@ class AppState extends ChangeNotifier {
     final finishedAt = _now();
     var logged = false;
     summary.outcomes.forEach((deviceId, outcome) {
+      // Unpaired meanwhile: nothing is remembered about it any more.
+      if (pairedDevice(deviceId) == null) return;
       final expectedMiss =
           automatic &&
           outcome == ClipDeliveryOutcome.unreachable &&
@@ -1586,13 +1612,8 @@ class AppState extends ChangeNotifier {
       case 'completed':
         final entry = activity[id];
         if (entry == null || !entry.isActive) return;
-        final path = event.path;
-        if (path != null && Platform.isAndroid) {
-          unawaited(_publishCompletedAndroidTransfer(entry, path));
-          return;
-        }
-        _finishTransfer(id, ActivityStatus.done, savedPath: path);
-        _notifyReceivedFile(entry, path);
+        _finishTransfer(id, ActivityStatus.done, savedPath: event.path);
+        _notifyReceivedFile(entry, event.path);
       case 'failed':
         _finishTransfer(
           id,
@@ -1610,31 +1631,13 @@ class AppState extends ChangeNotifier {
     _ => 'The file could not be saved.',
   };
 
-  Future<void> _publishCompletedAndroidTransfer(
-    DeviceActivity entry,
-    String path,
-  ) async {
-    final fileName = entry.fileName!;
-    try {
-      await _androidDownloads.publish(
-        sourcePath: path,
+  /// Only Android itself can put a file into the Downloads everybody sees.
+  Future<void> _publishToDownloads(File file, String fileName) =>
+      _androidDownloads.publish(
+        sourcePath: file.path,
         fileName: fileName,
         mimeType: _mimeType(fileName),
       );
-      _finishTransfer(entry.id, ActivityStatus.done);
-      _notifyReceivedFile(entry, null);
-    } catch (_) {
-      _finishTransfer(
-        entry.id,
-        ActivityStatus.failed,
-        detail: 'Could not save this file to Downloads.',
-      );
-    } finally {
-      try {
-        await File(path).delete();
-      } catch (_) {}
-    }
-  }
 
   Future<bool> openDownloads() async {
     if (!Platform.isAndroid) return false;
@@ -1657,18 +1660,11 @@ class AppState extends ChangeNotifier {
     );
   }
 
-  /// Android uses an app-private staging directory before MediaStore publishes to
-  /// Downloads. iOS keeps completed files in its Files-visible Documents folder.
+  /// Where received files are kept, except on Android (see [_publishToDownloads]).
+  /// The Files app shows this folder on an iPhone.
   Future<Directory> _resolveDestinationDir() async {
-    Directory base;
-    if (Platform.isAndroid) {
-      base = await getApplicationSupportDirectory();
-    } else if (Platform.isIOS) {
-      base = await getApplicationDocumentsDirectory();
-    } else {
-      base = await getApplicationDocumentsDirectory();
-    }
-    final dir = Directory('${base.path}/Received');
+    final documents = await getApplicationDocumentsDirectory();
+    final dir = Directory('${documents.path}/Received');
     await dir.create(recursive: true);
     return dir;
   }
@@ -1717,7 +1713,7 @@ class AppState extends ChangeNotifier {
     }
     if (saved is! List) return;
     clips = [];
-    final now = DateTime.now();
+    final now = _now();
     for (final entry in saved) {
       try {
         final clip = ClipPayload.fromJson(entry as Map<String, dynamic>);
@@ -1752,7 +1748,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _saveClips() async {
-    final now = DateTime.now();
+    final now = _now();
     clips.removeWhere((clip) => now.difference(clip.createdAt).inDays >= 7);
     final persisted = <String>[];
     var room = _maxPersistedClipBytes - 2;

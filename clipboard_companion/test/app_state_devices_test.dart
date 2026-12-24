@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:clipboard_companion/core/app_state.dart';
@@ -5,10 +7,12 @@ import 'package:clipboard_companion/core/content_hasher.dart';
 import 'package:clipboard_companion/core/crypto_utils.dart';
 import 'package:clipboard_companion/core/device_activity.dart';
 import 'package:clipboard_companion/core/device_link.dart';
+import 'package:clipboard_companion/core/file_receiver.dart';
 import 'package:clipboard_companion/core/models.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shelf/shelf.dart' as shelf;
 
 import 'app_state_test_support.dart';
 import 'file_transfer_test_support.dart';
@@ -87,7 +91,7 @@ void main() {
         key,
       );
       // The PC was faster: it has pinged the phone, and does not do so again at once.
-      phone.clipServer!.onAuthenticatedContact!(pc.identity.id, pcHost);
+      phone.clipServer.onAuthenticatedContact!(pc.identity.id, pcHost);
       lan.detach(phoneHost);
       await phone.pairedStore.addDevice(
         PairedDevice(id: pc.identity.id, name: 'PC', host: pcHost),
@@ -238,7 +242,7 @@ void main() {
     expect(await copyOnPc('one'), 1);
     // Sent by hand, it is sent.
     await lan.from(pcHost, () => pc.sendClip(clip('one')));
-    expect(phone.clips.map((clip) => clip.text).take(3), ['one', 'one', 'two']);
+    expect(phone.clips.map((clip) => clip.text), ['one', 'two']);
 
     // Copying the same again is how to try again.
     lan.detach(phoneHost);
@@ -254,6 +258,202 @@ void main() {
     await lan.from(pcHost, () => pc.setDevicePaused(phone.identity.id, false));
     expect(await copyOnPc('three'), 1);
   });
+
+  group('a share from another app', () {
+    /// The PC app, started again by the share. Its checks reach the phone, which
+    /// answers as [phoneAnswers] says.
+    Future<AppState> startedByShare({
+      Future<void> Function(shelf.Request request)? beforeAnswer,
+    }) async {
+      await pair();
+      final answers = phone.clipServer.buildHandler();
+      lan.from(
+        phoneHost,
+        () => lan.attach(phoneHost, (request) async {
+          await beforeAnswer?.call(request);
+          return answers(request);
+        }),
+      );
+      // The PC was started last, so the current preferences are its own.
+      final started = AppState(serverPort: 0, now: () => now);
+      addTearDown(started.dispose);
+      await lan.from(pcHost, () async {
+        await started.init(await SharedPreferences.getInstance());
+        await started.startSyncServices();
+      });
+      expect(started.isReady, isTrue);
+      expect(started.reachablePairedDevices, isEmpty);
+      return started;
+    }
+
+    test('that starts this one waits for the devices to answer', () async {
+      final answer = Completer<void>();
+      final started = await startedByShare(beforeAnswer: (_) => answer.future);
+      final found = lan.from(pcHost, started.findReachableDevice);
+      await pumpEventQueue();
+      answer.complete();
+      expect(await found, isTrue);
+    });
+
+    test('is not given up before the devices were looked for', () async {
+      // Asleep: too slow for the first check, which waits half a second.
+      var checks = 0;
+      final started = await startedByShare(
+        beforeAnswer: (request) async {
+          if (request.url.path == 'v1/ping' && checks++ == 0) {
+            await Completer<void>().future;
+          }
+        },
+      );
+      started.sweepSubnet = (_) async => const [];
+      expect(await lan.from(pcHost, started.findReachableDevice), isTrue);
+    });
+
+    test('says why it cannot be sent', () async {
+      expect(phone.noShareTargetMessage, startsWith('Add a device first'));
+      await pair();
+      lan.detach(pcHost);
+      expect(await lan.from(phoneHost, phone.findReachableDevice), isTrue);
+      now = now.add(const Duration(minutes: 1));
+      await phoneChecks();
+      await phoneChecks();
+      phone.sweepSubnet = (_) async => const [];
+      expect(await lan.from(phoneHost, phone.findReachableDevice), isFalse);
+      expect(phone.noShareTargetMessage, contains('could be reached'));
+      await phone.setDevicePaused(pc.identity.id, true);
+      expect(phone.noShareTargetMessage, contains('devices are paused'));
+      await phone.setSyncPaused(true);
+      expect(phone.noShareTargetMessage, startsWith('Sync is paused'));
+    });
+  });
+
+  test(
+    'a clip counts from when it arrived, not from when it was made',
+    () async {
+      await pair();
+      now = DateTime.now();
+      final old = ClipPayload(
+        id: 'pinned',
+        type: ClipType.text,
+        createdAt: now.subtract(const Duration(days: 30)),
+        text: 'pinned long ago',
+        contentHash: ContentHasher.textHash('pinned long ago'),
+        sourceDeviceName: 'Phone',
+      );
+      await phone.sendClip(old);
+      await pumpEventQueue();
+      expect(pc.clips.single.text, 'pinned long ago');
+      expect(pc.clips.single.createdAt, now);
+    },
+  );
+
+  test(
+    'the same content again moves up instead of being listed twice',
+    () async {
+      await pair();
+      for (final text in ['one', 'two', 'one']) {
+        now = now.add(const Duration(seconds: 1));
+        await phone.sendClip(clip(text));
+      }
+      expect(pc.clips.map((clip) => clip.text), ['one', 'two']);
+      expect(pc.clips.first.createdAt, now);
+      // Also what goes back and forth.
+      await lan.from(pcHost, () => pc.sendClip(clip('two')));
+      expect(pc.clips.map((clip) => clip.text), ['one', 'two']);
+      expect(phone.clips.map((clip) => clip.text), ['two', 'one']);
+    },
+  );
+
+  test(
+    'a clip that arrives after its device was unpaired is not listed',
+    () async {
+      await pair();
+      final answer = Completer<void>();
+      final answers = pc.clipServer.buildHandler();
+      lan.from(
+        pcHost,
+        () => lan.attach(pcHost, (request) async {
+          final response = await answers(request);
+          await answer.future;
+          return response;
+        }),
+      );
+      final sending = lan.from(phoneHost, () => phone.sendClip(clip('hello')));
+      await pumpEventQueue(times: 50);
+      await phone.unpairDevice(pc.identity.id);
+      answer.complete();
+      expect((await sending).message, 'Sent to PC.');
+      expect(phone.activity.entries, isEmpty);
+    },
+  );
+
+  test('sync that is turned off and on again at once stays on', () async {
+    await pair();
+    final stopped = Completer<void>();
+    final receiver = phone.fileReceiver;
+    phone.fileReceiver = _SlowToStop(stopped.future);
+    final off = lan.from(phoneHost, () => phone.setSyncPaused(true));
+    final on = lan.from(phoneHost, () => phone.setSyncPaused(false));
+    await pumpEventQueue();
+    stopped.complete();
+    await Future.wait([off, on]);
+    phone.fileReceiver = receiver;
+
+    expect(phone.isSyncPaused, isFalse);
+    await phoneChecks();
+    expect(statusOnPhone(), DeviceStatus.connected);
+  });
+
+  test(
+    'a phone is reached again after its socket was taken away in the background',
+    () async {
+      final sockets = <ServerSocket>[];
+      final phone = await IOOverrides.runZoned(
+        () => startAppState(lan, host: '10.0.0.3', now: () => now),
+        serverSocketBind:
+            (address, port, {backlog = 0, v6Only = false, shared = false}) =>
+                Zone.root.run(() => ServerSocket.bind(address, port)).then((
+                  socket,
+                ) {
+                  sockets.add(socket);
+                  return socket;
+                }),
+      );
+      addTearDown(phone.dispose);
+      Future<bool> answers() async {
+        try {
+          final socket = await Socket.connect(
+            '127.0.0.1',
+            phone.clipServer.port,
+          );
+          socket.write(
+            'GET /v1/id HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
+          );
+          final answer = await utf8.decodeStream(socket);
+          socket.destroy();
+          return answer.contains(phone.identity.id);
+        } on SocketException {
+          return false;
+        }
+      }
+
+      expect(await answers(), isTrue);
+      final server = phone.clipServer;
+      await phone.pauseSyncServices();
+      await phone.resumeSyncServices();
+      expect(sockets, hasLength(1));
+      expect(await answers(), isTrue);
+
+      // iOS does this without telling the app.
+      await phone.pauseSyncServices();
+      await sockets.single.close();
+      expect(await answers(), isFalse);
+      await phone.resumeSyncServices();
+      expect(phone.startupError, isNull);
+      expect(await answers(), isTrue);
+      expect(phone.clipServer, same(server));
+    },
+  );
 
   test('a paused device refuses, and the sender is told', () async {
     await pair();
@@ -487,4 +687,15 @@ void main() {
       expect(phone.links.recentHosts(now), isEmpty);
     },
   );
+}
+
+/// A file is being written, so that receiving takes a moment to stop.
+class _SlowToStop extends Fake implements FileReceiver {
+  _SlowToStop(this._stopped);
+
+  final Future<void> _stopped;
+
+  @override
+  Future<void> stopReceiving({String? transferId, String? fromDeviceId}) =>
+      _stopped;
 }

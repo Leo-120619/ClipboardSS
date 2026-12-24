@@ -36,6 +36,19 @@ class ClipPayload {
     required this.sourceDeviceName,
   });
 
+  ClipPayload copyWith({DateTime? createdAt, String? imageExtension}) =>
+      ClipPayload(
+        id: id,
+        type: type,
+        createdAt: createdAt ?? this.createdAt,
+        text: text,
+        imageBase64: imageBase64,
+        imageExtension: imageExtension ?? this.imageExtension,
+        previewText: previewText,
+        contentHash: contentHash,
+        sourceDeviceName: sourceDeviceName,
+      );
+
   /// How much of a text [preview] keeps. A list shows a few lines of it at most,
   /// and laying out a long text takes seconds.
   static const maxPreviewLength = 500;

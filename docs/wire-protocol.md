@@ -23,7 +23,9 @@ Contents: [Discovery](#discovery-mdns--bonjour) · [Transport and request limits
 - **TXT record**:
   - `deviceId`: the device's UUID.
   - `deviceName`: human-readable name, ASCII only (curly quotes are straightened and other
-    non-ASCII is dropped, because some Android resolvers fail on multi-byte TXT values).
+    non-ASCII is dropped, because some Android resolvers fail on multi-byte TXT values). If
+    nothing is left, a general name such as `Mac` or `Android Device`. Pairing exchanges the
+    full names.
   - `v`: `"2"` (protocol version). Browsers still list peers advertising an older `v`, marked
     "needs update", and never send to them.
 - Browsers drop a peer when it says goodbye (TTL 0) or its record TTL runs out unrefreshed.
@@ -450,6 +452,7 @@ All on port `51888`. Response bodies are JSON `{"status": "..."}` unless noted.
      Σ `(fileSize − bytes written)` on Swift and Dart (Dart also adds the full size of other
      offers still being set up). **Windows preallocates** each `.part` to `fileSize` with
      `SetLength`, so that space is already gone from `freeSpace` and `committed` is 0 there.
+     **Android** counts every file twice, because it copies it to Downloads in the end.
      When free space is already under the 500 MB floor, even a zero-byte offer is refused.
      When free space cannot be determined, transfers are not blocked.
    - `400 {"status":"error"}`: creating the temp file failed.
@@ -479,10 +482,11 @@ All on port `51888`. Response bodies are JSON `{"status": "..."}` unless noted.
 
 3. **`POST /v1/file/finish`**, envelope purpose `file-finish`, inner
    `{"transferId": "...", "sentAt": "..."}`. The receiver checks every chunk is present,
-   streams the `.part` through `fileHash` and, on a match, moves it to the destination.
+   streams the `.part` through `fileHash` and, on a match, moves it to the destination. Only
+   then does it answer. An Android device cannot move it: it copies it to Downloads.
    - `200 {"status":"complete"}` (Mac and Dart add `"fileName"`).
    - `409 {"status":"incomplete"}`: chunks missing; the session stays.
-   - `422 {"status":"hashMismatch"}` · `422 {"status":"error"}` (hashing or move failed):
+   - `422 {"status":"hashMismatch"}` · `422 {"status":"error"}` (hashing, move or copy failed):
      both destroy the session and its temp file.
    - `401`: unpaired, paused or AEAD failure.
    - `404 {"status":"unknown"}`: unknown transferId, **or a session owned by a different
@@ -493,7 +497,7 @@ All on port `51888`. Response bodies are JSON `{"status": "..."}` unless noted.
      cancelled mid-hash. Swift and C# hash under the transfer lock, so a second finish finds the
      transfer gone (`404`).
 
-   **Finish timeout.** The receiver answers only after hashing the whole file, so senders wait
+   **Finish timeout.** The receiver hashes the whole file before it answers, so senders wait
    `min(600, max(30, ceil(fileSize / 20 MiB)))` seconds for this one request (4 GiB → 205 s).
    A finish that times out is reported **unconfirmed**, not failed, and the sender sends no
    cancel: the receiver may still be saving the file. While a finish is hashing, idle GC

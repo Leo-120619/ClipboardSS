@@ -393,6 +393,7 @@ public final class ClipServer: @unchecked Sendable {
     /// Bonjour TXT records contain multi-byte UTF-8 (e.g. the curly apostrophe macOS
     /// uses in default computer names like "Leonardo's MacBook"), hiding the service
     /// from discovery entirely rather than just mangling the display name.
+    /// The full name is told when pairing.
     static func bonjourSafeTXTValue(_ value: String) -> String {
         let straightened = value
             .replacingOccurrences(of: "\u{2019}", with: "'")
@@ -400,7 +401,8 @@ public final class ClipServer: @unchecked Sendable {
             .replacingOccurrences(of: "\u{201C}", with: "\"")
             .replacingOccurrences(of: "\u{201D}", with: "\"")
 
-        return String(String.UnicodeScalarView(straightened.unicodeScalars.filter { $0.isASCII }))
+        let ascii = String(String.UnicodeScalarView(straightened.unicodeScalars.filter { $0.isASCII }))
+        return ascii.allSatisfy(\.isWhitespace) ? "Mac" : ascii
     }
 
     static func identityResponseBody(id: UUID, name: String) -> Data {

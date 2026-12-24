@@ -282,6 +282,40 @@ class ClipServer {
     await server?.close(force: true);
   }
 
+  /// Starts again if the server does not answer any more: iOS can take its socket away
+  /// while the app is suspended, and does not say so.
+  Future<void> ensureAnswering() async {
+    if (await _isAnswering()) return;
+    try {
+      await stop().timeout(_patience);
+    } catch (e) {
+      developer.log('The old server did not stop: $e', name: 'ClipServer');
+    }
+    await start();
+  }
+
+  static const _patience = Duration(seconds: 2);
+
+  Future<bool> _isAnswering() async {
+    Socket? socket;
+    try {
+      socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        port,
+        timeout: _patience,
+      )..done.ignore();
+      socket.write(
+        'GET /v1/id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+      );
+      await socket.first.timeout(_patience);
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      socket?.destroy();
+    }
+  }
+
   Future<Response> _handlePairStart(Request request) async {
     try {
       final body = _jsonOf(request);

@@ -106,4 +106,19 @@ void main() {
       isFalse,
     );
   });
+
+  // Some Android versions cannot resolve a record with anything else in it. The Mac
+  // and Windows apps have the same test.
+  test('the announced name has only ASCII characters', () {
+    for (final (name, announced) in [
+      ('Android Device', 'Android Device'),
+      ('Leonardo\u2019s MacBook', "Leonardo's MacBook"),
+      ('\u201cAda\u201d', '"Ada"'),
+      ('Caf\u00e9 \u2615', 'Caf '),
+      // What is left would tell nothing.
+      ('\u5ba2\u5385 \u7535\u8111', 'Windows PC'),
+    ]) {
+      expect(PeerAdvertiser.announcedName(name), announced);
+    }
+  });
 }

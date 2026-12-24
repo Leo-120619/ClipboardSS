@@ -7,9 +7,15 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 /// Windows.
 bool revealInFolder(String path) {
   if (!Platform.isWindows || !File(path).existsSync()) return false;
-  Process.start('explorer.exe', <String>['/select,', path]);
+  Process.start('explorer.exe', explorerArguments(path));
   return true;
 }
+
+/// Explorer does not take a path with `/` in it: it shows another folder then.
+List<String> explorerArguments(String path) => [
+  '/select,',
+  path.replaceAll('/', r'\'),
+];
 
 abstract class ReceivedFileNotifications {
   Future<void> initialize();

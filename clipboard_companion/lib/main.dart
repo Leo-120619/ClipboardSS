@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -161,7 +162,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   );
   final TextEditingController _searchController = TextEditingController();
   MobileClipFilter _selectedFilter = MobileClipFilter.all;
-  bool _openingSharedFiles = false;
+  bool _devicesOpen = false;
 
   @override
   void initState() {
@@ -199,44 +200,58 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// Shows the Devices page, which also offers what another app shares. Never a
+  /// second one on top of it: both would ask where to send it.
+  Future<void> _openDevices() async {
+    if (_devicesOpen) return;
+    _devicesOpen = true;
+    await Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => const DevicesScreen()));
+    _devicesOpen = false;
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
-    if (state.pendingShareBatch != null && !_openingSharedFiles) {
-      _openingSharedFiles = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (!mounted) return;
-        await Navigator.of(
-          context,
-        ).push(MaterialPageRoute(builder: (_) => const DevicesScreen()));
-        _openingSharedFiles = false;
+    if (state.pendingShareBatch != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _openDevices();
       });
     }
 
     return Scaffold(
       body: SafeArea(
         bottom: false,
-        child: Column(
-          children: [
-            _MacHeader(
-              searchController: _searchController,
-              selectedFilter: _selectedFilter,
-              canClear: state.clips.isNotEmpty,
-              onSearchChanged: (_) => setState(() {}),
-              onFilterChanged: (filter) {
-                setState(() => _selectedFilter = filter);
-              },
-              connection: _connectionSummary(state),
-              onDevicesPressed: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const DevicesScreen()),
-                );
-              },
-              onClearPressed: () => _confirmClearClips(context, state),
-            ),
-            const Divider(height: 1, color: Color(0xFF3A4046)),
-            Expanded(child: _bodyFor(state)),
-          ],
+        child: LayoutBuilder(
+          builder: (context, constraints) => Column(
+            children: [
+              // Scrolls where it does not fit: on a phone held sideways, with the
+              // keyboard open.
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: math.max(0, constraints.maxHeight - 1),
+                ),
+                child: SingleChildScrollView(
+                  primary: false,
+                  child: _MacHeader(
+                    searchController: _searchController,
+                    selectedFilter: _selectedFilter,
+                    canClear: state.clips.isNotEmpty,
+                    onSearchChanged: (_) => setState(() {}),
+                    onFilterChanged: (filter) {
+                      setState(() => _selectedFilter = filter);
+                    },
+                    connection: _connectionSummary(state),
+                    onDevicesPressed: _openDevices,
+                    onClearPressed: () => _confirmClearClips(context, state),
+                  ),
+                ),
+              ),
+              const Divider(height: 1, color: Color(0xFF3A4046)),
+              Expanded(child: _bodyFor(state)),
+            ],
+          ),
         ),
       ),
       floatingActionButton: state.isReady
@@ -381,7 +396,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     bool isError = false,
   }) {
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1257,49 +1272,61 @@ class _ClipboardSendSheetState extends State<ClipboardSendSheet> {
         bottom: MediaQuery.of(context).viewInsets.bottom,
       ),
       child: SafeArea(
-        child: Container(
-          padding: const EdgeInsets.all(24),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 16, 24, 16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Review Clipboard Content',
-                    style: textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: const Color(0xFF134E4A),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close_rounded),
-                    onPressed: () => Navigator.pop(context),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF0FDFA),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: const Color(0xFF99F6E4)),
-                ),
-                child: TextField(
-                  controller: _controller,
-                  maxLines: 8,
-                  minLines: 3,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    contentPadding: EdgeInsets.all(16),
-                    border: InputBorder.none,
-                    hintText: 'Type or paste clipboard content here...',
-                    hintStyle: TextStyle(color: Colors.grey),
-                  ),
-                  style: textTheme.bodyMedium?.copyWith(
-                    color: const Color(0xFF134E4A),
-                    height: 1.4,
+              // Where the keyboard leaves little room, this part scrolls: "Send" is
+              // always in reach.
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'Review Clipboard Content',
+                              style: textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.bold,
+                                color: const Color(0xFF134E4A),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded),
+                            onPressed: () => Navigator.pop(context),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF0FDFA),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: const Color(0xFF99F6E4)),
+                        ),
+                        child: TextField(
+                          controller: _controller,
+                          maxLines: 8,
+                          minLines: 3,
+                          autofocus: true,
+                          decoration: const InputDecoration(
+                            contentPadding: EdgeInsets.all(16),
+                            border: InputBorder.none,
+                            hintText: 'Type or paste clipboard content here...',
+                            hintStyle: TextStyle(color: Colors.grey),
+                          ),
+                          style: textTheme.bodyMedium?.copyWith(
+                            color: const Color(0xFF134E4A),
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

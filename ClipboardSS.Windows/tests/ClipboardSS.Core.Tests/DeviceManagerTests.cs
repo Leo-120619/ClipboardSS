@@ -266,6 +266,20 @@ public sealed class DeviceManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task AClipThatArrivesAfterItsDeviceWasUnpairedIsNotListed()
+    {
+        await PairAsync();
+        _lan.OnRequest = async (_, _) =>
+        {
+            _lan.OnRequest = null;
+            await _pc.Manager.UnpairAsync(_phone.Identity.Id);
+        };
+        var report = await _pc.Manager.SendClipAsync(Clip("hello"), Token);
+        Assert.Equal(ClipDeliveryOutcome.Delivered, Assert.Single(report.Deliveries).Outcome);
+        Assert.Empty(_pc.Manager.Snapshot().Activity);
+    }
+
+    [Fact]
     public async Task APausedDeviceRefusesAndTheSenderIsTold()
     {
         await PairAsync();

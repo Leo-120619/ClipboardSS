@@ -125,6 +125,24 @@ class PeerAdvertiser {
   final String _type = '_clipboardss._tcp';
   BonsoirBroadcast? _broadcast;
 
+  /// [name] in ASCII, without what cannot be written so: some Android versions do not
+  /// find a device that announces anything else. The full name is told when pairing.
+  static String announcedName(String name) {
+    final ascii = String.fromCharCodes(
+      name
+          .replaceAll(RegExp('[\u2018\u2019]'), "'")
+          .replaceAll(RegExp('[\u201c\u201d]'), '"')
+          .codeUnits
+          .where((unit) => unit < 0x80),
+    );
+    if (ascii.trim().isNotEmpty) return ascii;
+    return Platform.isIOS
+        ? 'iOS Device'
+        : Platform.isAndroid
+        ? 'Android Device'
+        : 'Windows PC';
+  }
+
   Future<void> start(DeviceIdentity identity, int port) async {
     await stop();
 
@@ -134,7 +152,7 @@ class PeerAdvertiser {
       port: port,
       attributes: {
         'deviceId': identity.id,
-        'deviceName': identity.name,
+        'deviceName': announcedName(identity.name),
         'v': '$wireProtocolVersion',
       },
     );

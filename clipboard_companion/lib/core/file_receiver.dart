@@ -122,6 +122,11 @@ class FileReceiver {
   /// Hashes a finished temp file off the main isolate (a seam for tests).
   final Future<String> Function(String path) fileHasher;
 
+  /// Copies a finished file to where the user finds it, on Android to Downloads. The
+  /// sender is told that it was delivered only then. Null when it is moved to
+  /// [destinationProvider] instead.
+  final Future<void> Function(File file, String fileName)? publish;
+
   final _sessions = <String, _Session>{};
 
   /// Offers past validation whose session is still being set up: holding the id
@@ -146,6 +151,7 @@ class FileReceiver {
     Future<void> Function(RandomAccessFile raf, int offset, List<int> bytes)?
     chunkWriter,
     Future<String> Function(String path)? fileHasher,
+    this.publish,
   }) : localDeviceId = canonicalDeviceId(localDeviceId),
        now = now ?? DateTime.now,
        replayGuard = replayGuard ?? ReplayGuard(),
@@ -285,17 +291,17 @@ class FileReceiver {
     RandomAccessFile? raf;
     try {
       final freeSpace = await freeSpaceProvider();
-      // Space still owed to active (and other in-flight) sessions counts as
-      // used: nothing is preallocated.
-      var committed = 0;
+      // Space still owed to this file and the others on their way counts as used:
+      // nothing is preallocated. A file that is copied in the end is there twice.
+      final copies = publish == null ? 1 : 2;
+      var owed = 0;
       for (final s in _sessions.values) {
-        committed += s.offer.fileSize - s.bytesWritten;
+        owed += s.offer.fileSize * copies - s.bytesWritten;
       }
-      for (final entry in _pendingOffers.entries) {
-        if (entry.key != offer.transferId) committed += entry.value.size;
+      for (final pending in _pendingOffers.values) {
+        owed += pending.size * copies;
       }
-      if (offer.fileSize >
-          freeSpace - committed - FileTransferConstants.freeSpaceReserve) {
+      if (owed > freeSpace - FileTransferConstants.freeSpaceReserve) {
         return FileTransferResponse(400, {'status': 'tooLarge'});
       }
       await transfersDirectory.create(recursive: true);
@@ -525,18 +531,18 @@ class FileReceiver {
     // Unregistered before the move: a cancel arriving now no longer applies.
     _sessions.remove(finish.transferId);
     try {
-      final destination = await _finalize(session);
+      final saved = await _finalize(session);
       _emit(
         FileTransferReceiveEvent(
           'completed',
           finish.transferId,
           sourceDeviceId: session.sourceDeviceId,
-          path: destination.path,
+          path: saved?.path,
         ),
       );
       return FileTransferResponse(200, {
         'status': 'complete',
-        'fileName': _basename(destination.path),
+        'fileName': saved == null ? session.fileName : _basename(saved.path),
       });
     } catch (_) {
       await _destroy(finish.transferId, session);
@@ -704,21 +710,45 @@ class FileReceiver {
     } catch (_) {}
   }
 
-  Future<File> _finalize(_Session session) async {
+  /// Puts a finished file where the user finds it. Returns it there; null when
+  /// [publish] did it.
+  Future<File?> _finalize(_Session session) async {
+    if (publish case final publish?) {
+      await publish(session.tempFile, session.fileName);
+      try {
+        await session.tempFile.delete();
+      } on FileSystemException {
+        // Removed at the next launch.
+      }
+      return null;
+    }
     final dir = destinationProvider();
     await dir.create(recursive: true);
     final destination = _uniqueDestination(dir, session.fileName);
-    File saved;
+    final claim = _claim(destination);
+    _claimed.add(claim);
     try {
-      saved = await session.tempFile.rename(destination.path);
-    } catch (_) {
-      // Cross-volume fallback.
-      saved = await session.tempFile.copy(destination.path);
-      await session.tempFile.delete();
+      File saved;
+      try {
+        saved = await session.tempFile.rename(destination.path);
+      } catch (_) {
+        // Cross-volume fallback.
+        saved = await session.tempFile.copy(destination.path);
+        await session.tempFile.delete();
+      }
+      await _markAsDownloaded(saved);
+      return saved;
+    } finally {
+      _claimed.remove(claim);
     }
-    await _markAsDownloaded(saved);
-    return saved;
   }
+
+  /// The places files are being moved to right now: another one with the same name
+  /// that finishes meanwhile must not overwrite them.
+  final _claimed = <String>{};
+
+  /// "a.txt" and "A.txt" are the same file on Windows.
+  static String _claim(File file) => file.path.toLowerCase();
 
   /// Tags a received file as coming from another computer, as browsers do, so
   /// SmartScreen and Office treat it as untrusted. NTFS only and best effort: a
@@ -764,9 +794,10 @@ class FileReceiver {
   }
 
   /// A folder counts too: `File.existsSync` is false for one.
-  static bool _isTaken(File file) =>
+  bool _isTaken(File file) =>
+      _claimed.contains(_claim(file)) ||
       FileSystemEntity.typeSync(file.path, followLinks: false) !=
-      FileSystemEntityType.notFound;
+          FileSystemEntityType.notFound;
 
   String _basename(String path) => path.split('/').last.split('\\').last;
 

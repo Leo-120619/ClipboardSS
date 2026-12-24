@@ -206,6 +206,7 @@ public sealed class ClipServerRouterTests
     [InlineData("Android Device", "Android Device")]
     [InlineData("Leonardo’s MacBook", "Leonardo's MacBook")]
     [InlineData("Café ☕", "Caf ")]
+    [InlineData("客厅 电脑", "Windows PC")]
     public void BonjourTxtSanitizerMatchesMac(string input, string expected) =>
         Assert.Equal(expected, ClipServerRouter.BonjourSafeTxtValue(input));
 

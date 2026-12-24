@@ -246,13 +246,21 @@ public sealed class ClipServerRouter(DeviceIdentity identity, IClipServerBackend
         return TextResponse(404, "Not Found");
     }
 
-    public static string BonjourSafeTxtValue(string value) => new(value
-        .Replace('\u2019', '\'')
-        .Replace('\u2018', '\'')
-        .Replace('\u201c', '"')
-        .Replace('\u201d', '"')
-        .Where(character => character <= 0x7f)
-        .ToArray());
+    /// <summary>
+    /// A device name in ASCII, without what cannot be written so: some Android versions do not find a device that
+    /// announces anything else. The full name is told when pairing.
+    /// </summary>
+    public static string BonjourSafeTxtValue(string value)
+    {
+        var ascii = new string(value
+            .Replace('\u2019', '\'')
+            .Replace('\u2018', '\'')
+            .Replace('\u201c', '"')
+            .Replace('\u201d', '"')
+            .Where(char.IsAscii)
+            .ToArray());
+        return string.IsNullOrWhiteSpace(ascii) ? "Windows PC" : ascii;
+    }
 
     /// <summary>
     /// Runs only after a successful AEAD open, before any side effect: 400 stale or 409 replayed,

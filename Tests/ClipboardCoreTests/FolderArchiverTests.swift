@@ -4,6 +4,37 @@ import Testing
 
 @Suite("Folder archiver")
 struct FolderArchiverTests {
+    @Test("the archive holds the folder and nothing else")
+    func contents() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("FolderArchiverTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? files.removeItem(at: directory) }
+        let folder = directory.appendingPathComponent("Trip", isDirectory: true)
+        try files.createDirectory(at: folder.appendingPathComponent("photos"), withIntermediateDirectories: true)
+        let photo = folder.appendingPathComponent("photos/1.jpg")
+        try Data("a".utf8).write(to: photo)
+        // Other systems would show this as a file of its own, "._1.jpg".
+        let note = Array("0081;0;x;".utf8)
+        #expect(setxattr(photo.path, "com.apple.quarantine", note, note.count, 0, 0) == 0)
+        // Leads nowhere.
+        try files.createSymbolicLink(atPath: folder.appendingPathComponent("link").path, withDestinationPath: "gone")
+
+        let archive = try FolderArchiver().zip(folder, into: directory)
+
+        let zipinfo = Process()
+        let output = Pipe()
+        zipinfo.executableURL = URL(fileURLWithPath: "/usr/bin/zipinfo")
+        zipinfo.arguments = ["-1", archive.path]
+        zipinfo.standardOutput = output
+        try zipinfo.run()
+        let listing = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        zipinfo.waitUntilExit()
+        let names = Set(listing.split(separator: "\n").map(String.init))
+        let expected: Set<String> = ["Trip/", "Trip/photos/", "Trip/photos/1.jpg", "Trip/link"]
+        #expect(names == expected)
+    }
+
     @Test("cancelling stops the zipping")
     func cancelling() async throws {
         let directory = FileManager.default.temporaryDirectory
@@ -37,59 +68,5 @@ struct FolderArchiverTests {
 
         #expect(throws: (any Error).self) { try archiver.zip(folder, into: directory) }
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("Small.zip").path))
-    }
-
-    @Test("TEMPORARY: what each way puts into the archive")
-    func probe() throws {
-        let files = FileManager.default
-        let directory = files.temporaryDirectory
-            .appendingPathComponent("FolderArchiverTests-\(UUID().uuidString)", isDirectory: true)
-        defer { try? files.removeItem(at: directory) }
-        let folder = directory.appendingPathComponent("Pr\u{FC}fung", isDirectory: true)
-        try files.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
-        try Data("a".utf8).write(to: folder.appendingPathComponent("\u{E4}.txt"))
-        try Data("b".utf8).write(to: folder.appendingPathComponent("sub/run.sh"))
-        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.appendingPathComponent("sub/run.sh").path)
-        try Data("ds".utf8).write(to: folder.appendingPathComponent(".DS_Store"))
-        try files.createSymbolicLink(atPath: folder.appendingPathComponent("link").path, withDestinationPath: "sub")
-        for name in ["user.note", "com.apple.ResourceFork", "com.apple.quarantine"] {
-            let value = Array("0081;0;x;".utf8)
-            print("ZIP PROBE setxattr", name, setxattr(folder.appendingPathComponent("\u{E4}.txt").path, name, value, value.count, 0, 0))
-        }
-
-        func run(_ tool: String, _ arguments: [String]) throws -> String {
-            let process = Process()
-            let output = Pipe()
-            process.executableURL = URL(fileURLWithPath: tool)
-            process.arguments = arguments
-            process.standardOutput = output
-            process.standardError = output
-            try process.run()
-            let text = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return String(decoding: text, as: UTF8.self) + "status \(process.terminationStatus)"
-        }
-        func show(_ way: String, _ archive: URL) throws {
-            for line in try run("/usr/bin/zipinfo", ["-v", archive.path]).split(separator: "\n")
-            where line.contains("  Central directory entry") || line.contains("general purpose") || line.contains("Unix file attributes")
-                || line.contains("file system or operating system of origin") || line.contains("extended local header") {
-                print("ZIP PROBE", way, "|", line)
-            }
-            for line in try run("/usr/bin/unzip", ["-l", archive.path]).split(separator: "\n") { print("ZIP PROBE", way, "|", line) }
-        }
-
-        var coordinationError: NSError?
-        var copyError: Error?
-        let uploading = directory.appendingPathComponent("uploading.zip")
-        NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &coordinationError) { archive in
-            do { try files.copyItem(at: archive, to: uploading) } catch { copyError = error }
-        }
-        print("ZIP PROBE uploading errors", String(describing: coordinationError), String(describing: copyError))
-        try show("uploading", uploading)
-        for (way, options) in [("norsrc", ["--norsrc"]), ("sequester", ["--sequesterRsrc"]), ("plain", [])] as [(String, [String])] {
-            let archive = directory.appendingPathComponent("\(way).zip")
-            print("ZIP PROBE", way, "|", try run("/usr/bin/ditto", ["-c", "-k"] + options + ["--keepParent", folder.path, archive.path]))
-            try show(way, archive)
-        }
     }
 }

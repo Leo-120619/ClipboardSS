@@ -492,6 +492,8 @@ public sealed class DeviceManager : IDisposable
             foreach (var delivery in deliveries)
             {
                 var id = delivery.DeviceId;
+                // Unpaired meanwhile: nothing is remembered about it any more.
+                if (Find(id) is null) continue;
                 if (delivery.Outcome == ClipDeliveryOutcome.Delivered) _reportedFailures.Remove(id);
                 else if (delivery.Outcome == ClipDeliveryOutcome.Unreachable && !_links.IsReachable(id) && !_links.IsHeard(id)) continue;
                 else if (!_reportedFailures.TryGetValue(id, out var reported) || reported != delivery.Outcome)

@@ -61,15 +61,7 @@ ClipPayload? acceptReceivedClip(ClipPayload payload) {
     return null;
   }
   if (!isRecognizedImage(bytes)) return null;
-  return ClipPayload(
-    id: payload.id,
-    type: payload.type,
-    createdAt: payload.createdAt,
-    text: payload.text,
-    imageBase64: payload.imageBase64,
+  return payload.copyWith(
     imageExtension: sanitizedImageExtension(payload.imageExtension ?? 'png'),
-    previewText: payload.previewText,
-    contentHash: payload.contentHash,
-    sourceDeviceName: payload.sourceDeviceName,
   );
 }

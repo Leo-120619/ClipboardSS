@@ -23,6 +23,7 @@ struct ClipServerTests {
     @Test("strips other non-ASCII characters rather than emitting raw UTF-8")
     func stripsOtherNonAsciiCharacters() {
         #expect(ClipServer.bonjourSafeTXTValue("Café ☕") == "Caf ")
+        #expect(ClipServer.bonjourSafeTXTValue("客厅 电脑") == "Mac")
     }
 
     @Test("identity response JSON contains id, name, v")
