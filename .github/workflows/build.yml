@@ -31,7 +31,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pictures"
           DEVICES_PICTURES="$RUNNER_TEMP/pictures" swift test --filter DevicesViewRenderTests
           cd "$RUNNER_TEMP/pictures"
-          for picture in *-dark.png devices-light.png activity-light.png compareNumbers-light.png; do
+          for picture in enterCode-dark.png enterCode-light.png mainWindow-dark.png mainWindow-light.png; do
             echo "PICTURE $picture"
             base64 -b 3000 -i "$picture"
             echo "PICTURE END"
@@ -82,6 +82,43 @@ jobs:
       # The Core tests again: some of what they cover only exists on Windows.
       - name: Build and run all tests
         run: dotnet test ClipboardSS.Windows/ClipboardSS.Windows.sln
+
+      # Temporary: shows the Devices window in the log.
+      - name: Print pictures of the Devices window
+        if: ${{ !cancelled() }}
+        shell: powershell
+        env:
+          DEVICES_PICTURES: ${{ runner.temp }}\pictures
+        run: |
+          $ErrorActionPreference = 'Continue'
+          dotnet test ClipboardSS.Windows/tests/ClipboardSS.App.Tests -- --filter-class ClipboardSS.App.Tests.DevicesWindowRenderTests
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+          function Shot($name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $shot = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $shot.Save("$env:DEVICES_PICTURES\$name.png")
+          }
+          $auto = [System.Windows.Automation.AutomationElement]
+          $exe = Get-ChildItem ClipboardSS.Windows/src/ClipboardSS.WinApp/bin -Recurse -Filter ClipboardSS.App.exe | Select-Object -First 1
+          $app = Start-Process $exe.FullName -PassThru
+          Start-Sleep 12
+          "RUNNING $(-not $app.HasExited)"
+          try { "ID " + (Invoke-WebRequest http://127.0.0.1:51888/v1/id -UseBasicParsing).Content } catch { "NO ANSWER $_" }
+          Shot 'Desktop1'
+          $mine = New-Object System.Windows.Automation.PropertyCondition ($auto::ProcessIdProperty), $app.Id
+          $buttons = $auto::RootElement.FindAll('Descendants', $mine) | Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' }
+          $buttons | ForEach-Object { "BUTTON '$($_.Current.Name)' '$($_.Current.AutomationId)'" }
+          $devices = $buttons | Where-Object { $_.Current.Name -like '*evices*' -or $_.Current.AutomationId -like '*evices*' } | Select-Object -First 1
+          if ($devices) { $devices.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep 3; Shot 'Desktop2' }
+          if (-not $app.HasExited) { Stop-Process $app }
+          Get-ChildItem $env:DEVICES_PICTURES -Filter *.png |
+            Where-Object { $_.Name -match '^(Desktop|(Devices|Problems|EnterCode|MainWindow)-dark|(Activity|SyncPaused|CompareNumbers|ShowCode|NoDevices)-light)' } |
+            ForEach-Object {
+              "PICTURE $($_.Name)"
+              [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) -split '(.{3000})' | Where-Object { $_ }
+              "PICTURE END"
+            }
 
   companion:
     name: Flutter companion (tests)
