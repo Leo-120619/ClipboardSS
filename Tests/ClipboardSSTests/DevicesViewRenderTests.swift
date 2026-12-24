@@ -71,7 +71,7 @@ struct DevicesViewRenderTests {
 }
 
 enum DevicesPageState: CaseIterable, Sendable {
-    case noDevices, devices, activity, problems, locked, enterCode, showCode, compareNumbers, mainWindow
+    case noDevices, devices, activity, problems, locked, enterCode, showCode, codeEnded, compareNumbers, mainWindow
 
     @MainActor
     fileprivate func makeView() async throws -> AnyView {
@@ -113,6 +113,9 @@ enum DevicesPageState: CaseIterable, Sendable {
             return AnyView(DevicesView(model: model, isAddingDevice: true))
         case .showCode:
             model.showPairingCode()
+            return AnyView(DevicesView(model: model, isAddingDevice: true))
+        case .codeEnded:
+            try await receivePairing(from: "Pixel 9", in: model, isGenuine: false)
             return AnyView(DevicesView(model: model, isAddingDevice: true))
         case .compareNumbers:
             try await receivePairing(from: "Pixel 9", in: model)
@@ -182,9 +185,10 @@ enum DevicesPageState: CaseIterable, Sendable {
         model.lastError = "Not sent to Desk PC. It could not be reached."
     }
 
-    /// The other device entered the code this Mac shows, so both show a number now.
+    /// The other device entered the code this Mac shows. Both show a number now, or the code is spent
+    /// because the device did not keep to what it announced.
     @MainActor
-    private func receivePairing(from name: String, in model: AppModel) async throws {
+    private func receivePairing(from name: String, in model: AppModel, isGenuine: Bool = true) async throws {
         let coordinator = model.pairingCoordinator
         model.showPairingCode()
         let (session, salt, id) = (PairingSession(), PairingSession.randomSalt(), UUID())
@@ -195,7 +199,7 @@ enum DevicesPageState: CaseIterable, Sendable {
         _ = coordinator.handlePairRevealRequest(
             initiatorId: id,
             initiatorPubKeyBase64: session.ephemeralPublicKey.base64EncodedString(),
-            saltBase64: salt.base64EncodedString()
+            saltBase64: (isGenuine ? salt : PairingSession.randomSalt()).base64EncodedString()
         )
     }
 }

@@ -19,7 +19,7 @@ using Wpf.Ui.Appearance;
 
 namespace ClipboardSS.App.Tests;
 
-public enum DevicesPageState { NoDevices, Devices, Activity, Problems, SyncPaused, EnterCode, ShowCode, CompareNumbers, MainWindow }
+public enum DevicesPageState { NoDevices, Devices, Activity, Problems, SyncPaused, EnterCode, ShowCode, CodeEnded, CompareNumbers, MainWindow }
 
 /// <summary>
 /// Draws the Devices window in every state it can be in. What it says is tested in DeviceRowsTests; this shows
@@ -45,7 +45,7 @@ public sealed class DevicesWindowRenderTests
 
         var picture = Draw(window);
         Assert.True(ColourCount(picture) > 4);
-        Assert.Empty(UiThread.TakeBindingErrors());
+        if (UiThread.TakeBindingErrors() is { Length: > 0 } errors) Assert.Fail(errors);
         if (Environment.GetEnvironmentVariable("DEVICES_PICTURES") is { Length: > 0 } folder)
             Save(picture, Path.Combine(folder, $"{state}-{(isDark ? "dark" : "light")}.png"));
     });
@@ -203,7 +203,8 @@ public sealed class DevicesWindowRenderTests
             if (state == DevicesPageState.EnterCode) return window;
             ((ToggleButton)window.FindName("ShowCodeChoice")).IsChecked = true;
             Click(window, "ShowCodeChoice");
-            if (state == DevicesPageState.CompareNumbers) await ReceivePairingAsync();
+            if (state == DevicesPageState.CodeEnded) await ReceivePairingAsync(PairRevealOutcome.Invalid);
+            if (state == DevicesPageState.CompareNumbers) await ReceivePairingAsync(PairRevealOutcome.Ok);
             return window;
         }
 
@@ -295,17 +296,21 @@ public sealed class DevicesWindowRenderTests
             _model.ReportError("Not sent to Desk PC. It could not be reached.");
         }
 
-        /// <summary>The other device entered the code this one shows, so both show a number now.</summary>
-        private async Task ReceivePairingAsync()
+        /// <summary>
+        /// The other device entered the code this one shows. Both show a number now, or the code is spent
+        /// because the device did not keep to what it announced.
+        /// </summary>
+        private async Task ReceivePairingAsync(PairRevealOutcome expected)
         {
             var (id, session, salt) = (Guid.NewGuid(), new PairingSession(), PairingSession.RandomSalt());
             var commitment = PairingSession.Commitment(session.EphemeralPublicKey, salt);
             await _model.PairingCoordinator.HandlePairStartAsync(
                 new PairStartRequest(id, "Pixel 9", Convert.ToBase64String(commitment)), PhoneHost, CancellationToken.None);
+            if (expected != PairRevealOutcome.Ok) salt = PairingSession.RandomSalt();
             var outcome = await _model.PairingCoordinator.HandlePairRevealAsync(
                 new PairRevealRequest(id, Convert.ToBase64String(session.EphemeralPublicKey), Convert.ToBase64String(salt)),
                 CancellationToken.None);
-            Assert.Equal(PairRevealOutcome.Ok, outcome);
+            Assert.Equal(expected, outcome);
         }
 
         IReadOnlyList<Peer> IDeviceNetwork.VisiblePeers => [];
