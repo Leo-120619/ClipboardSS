@@ -112,7 +112,7 @@ void main() {
   test('the announced name has only ASCII characters', () {
     for (final (name, announced) in [
       ('Android Device', 'Android Device'),
-      ('Leonardo\u2019s MacBook', "Leonardo's MacBook"),
+      ('Ada\u2019s MacBook', "Ada's MacBook"),
       ('\u201cAda\u201d', '"Ada"'),
       ('Caf\u00e9 \u2615', 'Caf '),
       // What is left would tell nothing.
